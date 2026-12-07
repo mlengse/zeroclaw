@@ -487,7 +487,23 @@ fn parses_herdr_json_rpc_report_agent_and_session_envelopes() {
     sm.on_ipc_message(&working, 100);
     assert_eq!(sm.phase(), HarnessSessionPhase::Thinking);
     let sess_ev = sm.on_ipc_message(&session_only, 5_000);
-    assert!(sess_ev.is_empty());
+    assert!(
+        !sess_ev
+            .iter()
+            .any(|e| matches!(e, PtyEvent::PhaseChanged { .. })),
+        "mid-turn pane.report_agent_session must not emit PhaseChanged: {sess_ev:?}"
+    );
+    assert!(
+        sess_ev.iter().any(|e| matches!(
+            e,
+            PtyEvent::SessionReported {
+                agent_session_id,
+                ..
+            } if agent_session_id == "oc-sess-10"
+        )),
+        "expected PtyEvent::SessionReported for oc-sess-10: {sess_ev:?}"
+    );
+    assert_eq!(sm.agent_session_id(), Some("oc-sess-10"));
     assert_eq!(sm.phase(), HarnessSessionPhase::Thinking);
 }
 

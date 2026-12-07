@@ -1122,6 +1122,10 @@ struct HerdrJsonRpcParams {
     source: Option<String>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    session_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1143,20 +1147,42 @@ impl<'de> Deserialize<'de> for IpcStateMessage {
         D: serde::Deserializer<'de>,
     {
         let frame = DualFormatIpcFrame::deserialize(deserializer)?;
-        match frame {
+        let msg = match frame {
             DualFormatIpcFrame::HerdrJsonRpc(rpc) => {
-                Self::from_json_rpc(rpc).map_err(serde::de::Error::custom)
+                Self::from_json_rpc(rpc).map_err(serde::de::Error::custom)?
             }
-            DualFormatIpcFrame::Flat(flat) => Ok(Self {
+            DualFormatIpcFrame::Flat(flat) => Self {
                 pane_id: flat.pane_id,
                 state: flat.state,
                 event: flat.event,
                 ts: flat.ts,
                 detail: flat.detail,
                 agent_session_id: flat.agent_session_id,
-            }),
+            },
+        };
+        if let Some(ref session_id) = msg.agent_session_id {
+            validate_agent_session_id(session_id).map_err(serde::de::Error::custom)?;
         }
+        Ok(msg)
     }
+}
+
+/// Validate an `agent_session_id` (`1..=256` bytes/chars, no control characters).
+///
+/// # Errors
+/// Returns a descriptive reason if the ID is empty, exceeds 256 bytes/chars,
+/// or contains control characters.
+pub fn validate_agent_session_id(raw: &str) -> Result<&str, String> {
+    if raw.is_empty() {
+        return Err("agent_session_id must not be empty".to_string());
+    }
+    if raw.len() > 256 || raw.chars().count() > 256 {
+        return Err("agent_session_id must be <= 256 bytes/chars".to_string());
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("agent_session_id must not contain control characters".to_string());
+    }
+    Ok(raw)
 }
 
 impl IpcStateMessage {
@@ -1182,7 +1208,11 @@ impl IpcStateMessage {
                     state,
                     event,
                     ts: params.seq,
-                    detail: params.detail.or(params.source),
+                    detail: params
+                        .detail
+                        .or(params.message)
+                        .or(params.session_file)
+                        .or(params.source),
                     agent_session_id: params.agent_session_id,
                 })
             }
@@ -1191,7 +1221,11 @@ impl IpcStateMessage {
                 state: RawDetectedState::Idle,
                 event: "pane.report_agent_session".to_string(),
                 ts: params.seq,
-                detail: params.detail.or(params.source),
+                detail: params
+                    .detail
+                    .or(params.message)
+                    .or(params.session_file)
+                    .or(params.source),
                 agent_session_id: params.agent_session_id,
             }),
             other => Err(format!("unsupported Herdr JSON-RPC method `{other}`")),

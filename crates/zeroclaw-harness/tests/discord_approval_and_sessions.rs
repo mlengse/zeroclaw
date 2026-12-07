@@ -400,6 +400,7 @@ fn sample_session_state(
         phase,
         pending_idle: None,
         active_approval: None,
+        agent_session_id: None,
         started_at_ms: 1_000,
         last_output_at_ms: 1_000,
         last_state_change_at_ms: 1_000,

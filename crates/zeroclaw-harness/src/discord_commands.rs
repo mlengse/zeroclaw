@@ -325,6 +325,9 @@ struct RegistryRecord {
     state: PtySessionState,
     pending_runtime_switch: Option<SelectedAgentRuntime>,
     control_tx: Option<mpsc::Sender<PtyControlCommand>>,
+    agent_session_id: Option<String>,
+    workspace_path: PathBuf,
+    last_activity_ms: u64,
 }
 
 /// Thread-isolated registry binding Discord recipients to [`PtySessionState`] and optional git worktrees.
@@ -349,6 +352,9 @@ impl SessionRegistry {
     ) {
         let sid = state.session_id.clone();
         let recipient = state.channel_recipient.clone();
+        let agent_session_id = state.agent_session_id.clone();
+        let workspace_path = state.workspace_path.clone();
+        let last_activity_ms = state.last_output_at_ms.max(state.last_state_change_at_ms);
         {
             let mut map = self.sessions.write();
             map.insert(
@@ -357,6 +363,9 @@ impl SessionRegistry {
                     state,
                     pending_runtime_switch: None,
                     control_tx,
+                    agent_session_id,
+                    workspace_path,
+                    last_activity_ms,
                 },
             );
         }
@@ -410,6 +419,51 @@ impl SessionRegistry {
                 rec.state.selected_runtime = queued_rt;
             }
         }
+    }
+
+    /// Record the validated external `agent_session_id` (e.g. from `PtyEvent::SessionReported`)
+    /// and sync `last_activity_ms`. Returns `true` if `session_id` was found.
+    pub fn update_agent_session_id(&self, session_id: &str, agent_session_id: String) -> bool {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut sessions = self.sessions.write();
+        if let Some(rec) = sessions.get_mut(session_id) {
+            rec.agent_session_id = Some(agent_session_id.clone());
+            rec.state.agent_session_id = Some(agent_session_id);
+            rec.last_activity_ms = now_ms;
+            rec.state.last_state_change_at_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return the tracked external `agent_session_id` for `session_id`, if any.
+    #[must_use]
+    pub fn agent_session_id_for(&self, session_id: &str) -> Option<String> {
+        self.sessions
+            .read()
+            .get(session_id)
+            .and_then(|rec| rec.agent_session_id.clone())
+    }
+
+    /// Return the tracked `workspace_path` for `session_id`, if registered.
+    #[must_use]
+    pub fn workspace_path_for(&self, session_id: &str) -> Option<PathBuf> {
+        self.sessions
+            .read()
+            .get(session_id)
+            .map(|rec| rec.workspace_path.clone())
+    }
+
+    /// Return the last recorded activity epoch timestamp (ms) for `session_id`, if registered.
+    #[must_use]
+    pub fn last_activity_ms_for(&self, session_id: &str) -> Option<u64> {
+        self.sessions
+            .read()
+            .get(session_id)
+            .map(|rec| rec.last_activity_ms)
     }
 
     /// Compute idle elapsed milliseconds for each registered session (used by `maybe_trigger_dream`).
@@ -717,6 +771,14 @@ pub async fn run_discord_event_bridge(
             Ok(PtyEvent::PhaseChanged { session_id, to, .. }) => {
                 if let Some(ref reg) = registry {
                     reg.update_phase(&session_id, to);
+                }
+            }
+            Ok(PtyEvent::SessionReported {
+                session_id,
+                agent_session_id,
+            }) => {
+                if let Some(ref reg) = registry {
+                    let _ = reg.update_agent_session_id(&session_id, agent_session_id);
                 }
             }
             Ok(PtyEvent::ApprovalRequested {

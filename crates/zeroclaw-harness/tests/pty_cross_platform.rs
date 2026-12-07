@@ -118,6 +118,9 @@ async fn spawns_mock_cli_in_real_pty_and_roundtrips_approval_to_exit() {
                     .await
                     .expect("send resolve approval");
                 }
+                Ok(PtyEvent::SessionReported { agent_session_id, .. }) => {
+                    trace_log.push(format!("SessionReported: {agent_session_id}"));
+                }
                 Ok(PtyEvent::OutputChunk { stripped_text, .. }) => {
                     trace_log.push(format!("OutputChunk: {stripped_text:?}"));
                     assert!(

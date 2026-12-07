@@ -10,8 +10,10 @@ use crate::sulur_bridge::{
 };
 use crate::{HarnessLifecycleHooks, HarnessResult};
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use serde_json::json;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroclaw_api::attribution::{Attributable, MemoryKind as AttrMemoryKind, Role};
@@ -235,11 +237,83 @@ impl Memory for SulurWireMemory {
     }
 }
 
+/// Per-session turn activity and workspace tracking for idle quiescence detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionIdleState {
+    /// Workspace path associated with this session's active/last turn.
+    pub workspace_path: PathBuf,
+    /// Epoch milliseconds of the last recorded turn start or completion.
+    pub last_activity_ms: u64,
+    /// `true` while a turn is in-flight (`on_before_turn*` without matching `on_after_turn`).
+    pub active_turn: bool,
+}
+
+/// Thread-safe per-session tracker determining when all managed sessions are quiescent.
+#[derive(Debug, Default)]
+pub struct SessionIdleTracker {
+    sessions: Mutex<HashMap<String, SessionIdleState>>,
+}
+
+impl SessionIdleTracker {
+    /// Record that `session_id` has started an active turn in `workspace_path`.
+    pub fn mark_turn_started(&self, session_id: &str, workspace_path: &Path, now_ms: u64) {
+        let mut guard = self.sessions.lock();
+        guard.insert(
+            session_id.to_string(),
+            SessionIdleState {
+                workspace_path: workspace_path.to_path_buf(),
+                last_activity_ms: now_ms,
+                active_turn: true,
+            },
+        );
+    }
+
+    /// Record that `session_id` has completed its active turn at `now_ms`.
+    pub fn mark_turn_finished(&self, session_id: &str, now_ms: u64) {
+        let mut guard = self.sessions.lock();
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.active_turn = false;
+            entry.last_activity_ms = now_ms;
+        } else {
+            guard.insert(
+                session_id.to_string(),
+                SessionIdleState {
+                    workspace_path: PathBuf::from("."),
+                    last_activity_ms: now_ms,
+                    active_turn: false,
+                },
+            );
+        }
+    }
+
+    /// Snapshot per-session idle durations (`None` when a session is mid-turn).
+    /// Returns `None` if no sessions have been tracked yet.
+    #[must_use]
+    pub fn idle_durations_ms(&self, now_ms: u64) -> Option<Vec<Option<u64>>> {
+        let guard = self.sessions.lock();
+        if guard.is_empty() {
+            return None;
+        }
+        let durations = guard
+            .values()
+            .map(|state| {
+                if state.active_turn {
+                    None
+                } else {
+                    Some(now_ms.saturating_sub(state.last_activity_ms))
+                }
+            })
+            .collect();
+        Some(durations)
+    }
+}
+
 /// High-level deterministic turn & idle orchestrator combining [`SulurBridge`] with configured budgets.
 #[derive(Debug, Clone)]
 pub struct SulurLifecycleManager {
     bridge: Arc<SulurBridge>,
     last_activity_ms: Arc<std::sync::atomic::AtomicU64>,
+    session_tracker: Arc<SessionIdleTracker>,
 }
 
 impl SulurLifecycleManager {
@@ -249,7 +323,14 @@ impl SulurLifecycleManager {
         Self {
             bridge,
             last_activity_ms: Arc::new(std::sync::atomic::AtomicU64::new(now_epoch_ms())),
+            session_tracker: Arc::new(SessionIdleTracker::default()),
         }
+    }
+
+    /// Borrow the per-session idle tracker.
+    #[must_use]
+    pub fn session_tracker(&self) -> &Arc<SessionIdleTracker> {
+        &self.session_tracker
     }
 
     /// Borrow underlying [`SulurBridge`].
@@ -556,9 +637,19 @@ impl HarnessLifecycleHooks for SulurLifecycleManager {
         workspace_path: &Path,
         prompt: &str,
     ) -> HarnessResult<Option<String>> {
-        let injected = self
+        self.session_tracker
+            .mark_turn_started(session_id, workspace_path, now_epoch_ms());
+        let injected = match self
             .inject_context(scope, session_id, workspace_path, prompt)
-            .await?;
+            .await
+        {
+            Ok(injected) => injected,
+            Err(err) => {
+                self.session_tracker
+                    .mark_turn_finished(session_id, now_epoch_ms());
+                return Err(err);
+            }
+        };
         if injected.formatted_block.is_empty() {
             Ok(None)
         } else {
@@ -572,16 +663,23 @@ impl HarnessLifecycleHooks for SulurLifecycleManager {
         session_id: &str,
         summary: &str,
     ) -> HarnessResult<()> {
-        self.record_turn(scope, session_id, None, summary, &[], &[])
-            .await
+        let res = self
+            .record_turn(scope, session_id, None, summary, &[], &[])
+            .await;
+        self.session_tracker
+            .mark_turn_finished(session_id, now_epoch_ms());
+        res
     }
 
     async fn on_idle(&self) -> HarnessResult<()> {
-        let last_ms = self
-            .last_activity_ms
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let idle_ms = now_epoch_ms().saturating_sub(last_ms);
-        let _triggered = self.maybe_trigger_dream(&[Some(idle_ms)]).await?;
+        let now_ms = now_epoch_ms();
+        let durations = self.session_tracker.idle_durations_ms(now_ms).unwrap_or_else(|| {
+            let last_ms = self
+                .last_activity_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            vec![Some(now_ms.saturating_sub(last_ms))]
+        });
+        let _triggered = self.maybe_trigger_dream(&durations).await?;
         Ok(())
     }
 }

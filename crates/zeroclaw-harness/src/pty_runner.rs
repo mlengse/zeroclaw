@@ -138,6 +138,9 @@ pub struct PtySessionState {
     pub pending_idle: Option<PendingIdleConfirmation>,
     /// Active blocking approval prompt awaiting Discord button click, if any.
     pub active_approval: Option<ApprovalPromptPayload>,
+    /// Reported external sub-agent session ID (for `/resume`), if captured via IPC.
+    #[serde(default)]
+    pub agent_session_id: Option<String>,
     /// Unix epoch ms timestamps for timeout/idle accounting.
     pub started_at_ms: u64,
     pub last_output_at_ms: u64,
@@ -182,6 +185,10 @@ pub enum PtyEvent {
         session_id: String,
         payload: ApprovalPromptPayload,
     },
+    SessionReported {
+        session_id: String,
+        agent_session_id: String,
+    },
     Exited {
         session_id: String,
         exit_code: Option<i32>,
@@ -215,6 +222,7 @@ pub struct HarnessStateMachine {
     phase: HarnessSessionPhase,
     pending_idle: Option<PendingIdleConfirmation>,
     active_approval: Option<ApprovalPromptPayload>,
+    agent_session_id: Option<String>,
     ipc_blocked: bool,
     started_at_ms: u64,
     last_output_at_ms: u64,
@@ -238,6 +246,7 @@ impl HarnessStateMachine {
             phase: HarnessSessionPhase::Idle,
             pending_idle: None,
             active_approval: None,
+            agent_session_id: None,
             ipc_blocked: false,
             started_at_ms,
             last_output_at_ms: started_at_ms,
@@ -262,6 +271,12 @@ impl HarnessStateMachine {
     #[must_use]
     pub const fn active_approval(&self) -> Option<&ApprovalPromptPayload> {
         self.active_approval.as_ref()
+    }
+
+    /// Validated external sub-agent session ID reported via IPC, if any.
+    #[must_use]
+    pub fn agent_session_id(&self) -> Option<&str> {
+        self.agent_session_id.as_deref()
     }
 
     /// Bounded ANSI-stripped line ring buffer.
@@ -384,11 +399,23 @@ impl HarnessStateMachine {
         if matches!(self.phase, HarnessSessionPhase::Terminated { .. }) {
             return Vec::new();
         }
+        let mut events = Vec::new();
+        if let Some(raw_id) = msg.agent_session_id.as_deref()
+            && let Ok(valid_id) = crate::detector::validate_agent_session_id(raw_id)
+        {
+            let changed = self.agent_session_id.as_deref() != Some(valid_id);
+            self.agent_session_id = Some(valid_id.to_string());
+            if changed {
+                events.push(PtyEvent::SessionReported {
+                    session_id: self.session_id.clone(),
+                    agent_session_id: valid_id.to_string(),
+                });
+            }
+        }
         // Session registration/selection frames carry `agent_session_id` metadata without a state transition.
         if msg.event == "pane.report_agent_session" {
-            return Vec::new();
+            return events;
         }
-        let mut events = Vec::new();
         match msg.state {
             RawDetectedState::Blocked => {
                 self.ipc_blocked = true;
@@ -759,6 +786,7 @@ impl PtySessionHandle {
             phase: HarnessSessionPhase::Idle,
             pending_idle: None,
             active_approval: None,
+            agent_session_id: None,
             started_at_ms,
             last_output_at_ms: started_at_ms,
             last_state_change_at_ms: started_at_ms,
@@ -1109,6 +1137,7 @@ fn sync_and_broadcast(
         guard.phase = sm.phase();
         guard.pending_idle = sm.pending_idle();
         guard.active_approval = sm.active_approval().cloned();
+        guard.agent_session_id = sm.agent_session_id().map(str::to_string);
         guard.last_output_at_ms = sm.last_output_at_ms();
         guard.last_state_change_at_ms = sm.last_state_change_at_ms();
     }

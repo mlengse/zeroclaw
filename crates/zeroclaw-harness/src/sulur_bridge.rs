@@ -739,7 +739,7 @@ impl SulurBridge {
         let mut params = Map::new();
         params.insert("limit".to_string(), json!(limit.max(1)));
         params.insert("enhanced".to_string(), json!(enhanced));
-        params.insert("explain".to_string(), json!(explain));
+        params.insert("explain".to_string(), json!(explain || flags.explain));
         params.insert("include_expired".to_string(), json!(false));
         params.insert("include_superseded".to_string(), json!(false));
         params.insert(
@@ -753,6 +753,7 @@ impl SulurBridge {
                 "late_interaction": flags.late_interaction,
                 "dream_augmented": flags.dream_augmented,
                 "propagation": flags.propagation,
+                "explain": flags.explain,
             }),
         );
         if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
