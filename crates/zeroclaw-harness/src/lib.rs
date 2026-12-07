@@ -13,6 +13,7 @@
 pub mod detector;
 pub mod discord_commands;
 pub mod lifecycle_hooks;
+pub mod opencode_plugin;
 pub mod pty_runner;
 pub mod sulur_bridge;
 
@@ -21,7 +22,9 @@ use std::sync::Arc;
 use thiserror::Error;
 use zeroclaw_config::harness::SulurHarnessConfig;
 
+pub use discord_commands::SessionRegistry;
 pub use lifecycle_hooks::{SulurLifecycleManager, SulurWireMemory};
+pub use pty_runner::PtySessionHandle;
 pub use sulur_bridge::SulurBridge;
 
 /// Typed domain error enum for `zeroclaw-harness` (Constitution Principle VI).

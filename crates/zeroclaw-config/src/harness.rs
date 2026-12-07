@@ -1,4 +1,4 @@
-//! Configuration schema types for the isolated Herdr-Sulur harness (`[harness]` / `[harness.sulur]`).
+//! Configuration schema types for the isolated Herdr-Sulur harness (`[harness]` / `[harness.sulur]` / `[harness.herdr]`).
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -13,6 +13,44 @@ pub struct HarnessConfig {
     #[serde(default)]
     #[nested]
     pub sulur: SulurHarnessConfig,
+    /// Herdr runtime wiring, live PTY streaming, and OpenCode plugin bootstrap (`[harness.herdr]`).
+    #[serde(default)]
+    #[nested]
+    pub herdr: HerdrHarnessConfig,
+}
+
+/// Top-level configuration block `[harness.herdr]` in ZeroClaw config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "harness.herdr"]
+pub struct HerdrHarnessConfig {
+    /// Enables idempotent OpenCode v1/v2 plugin bootstrap; `false` triggers immediate Tier-2 Regex Fallback (`default: true`).
+    #[serde(default = "default_true_flag")]
+    pub auto_install_opencode_plugin: bool,
+    /// Minimum interval in milliseconds between rolling single-message Discord `PATCH` edits (`default: 1200`).
+    #[serde(default = "default_stream_debounce_ms")]
+    pub stream_debounce_ms: u64,
+    /// Maximum UTF-8 characters retained in `LiveStreamState::tail_buf` (`default: 1800`).
+    #[serde(default = "default_stream_tail_chars")]
+    pub stream_tail_chars: usize,
+    /// Optional override for OpenCode config dir (`$OPENCODE_CONFIG_DIR` -> `$XDG_CONFIG_HOME/opencode` -> `~/.config/opencode`).
+    #[serde(default)]
+    pub opencode_config_dir: Option<PathBuf>,
+    /// Optional override for OpenCode state dir (`$XDG_STATE_HOME/opencode` -> `~/.local/state/opencode`).
+    #[serde(default)]
+    pub opencode_state_dir: Option<PathBuf>,
+}
+
+impl Default for HerdrHarnessConfig {
+    fn default() -> Self {
+        Self {
+            auto_install_opencode_plugin: true,
+            stream_debounce_ms: default_stream_debounce_ms(),
+            stream_tail_chars: default_stream_tail_chars(),
+            opencode_config_dir: None,
+            opencode_state_dir: None,
+        }
+    }
 }
 
 /// Sidecar discovery and bootstrap behavior for `sulur-server`.
@@ -279,6 +317,14 @@ const fn default_idle_debounce_secs() -> u64 {
     300
 }
 
+const fn default_stream_debounce_ms() -> u64 {
+    1_200
+}
+
+const fn default_stream_tail_chars() -> usize {
+    1_800
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +336,11 @@ mod tests {
         assert_eq!(defaults.sulur.sidecar_mode, SidecarMode::ManagedSidecar);
         assert_eq!(defaults.sulur.briefing_budget.max_total_chars, 3_500);
         assert_eq!(defaults.sulur.spool.max_spool_bytes, 64 * 1024 * 1024);
+        assert!(defaults.herdr.auto_install_opencode_plugin);
+        assert_eq!(defaults.herdr.stream_debounce_ms, 1_200);
+        assert_eq!(defaults.herdr.stream_tail_chars, 1_800);
+        assert_eq!(defaults.herdr.opencode_config_dir, None);
+        assert_eq!(defaults.herdr.opencode_state_dir, None);
 
         let custom: HarnessConfig = toml::from_str(
             r#"
@@ -297,6 +348,13 @@ mod tests {
 enabled = false
 sidecar_mode = "external_only"
 approval_timeout_secs = 120
+
+[herdr]
+auto_install_opencode_plugin = false
+stream_debounce_ms = 1500
+stream_tail_chars = 1600
+opencode_config_dir = "/tmp/opencode-cfg"
+opencode_state_dir = "/tmp/opencode-state"
 "#,
         )
         .expect("override toml parses");
@@ -304,5 +362,16 @@ approval_timeout_secs = 120
         assert_eq!(custom.sulur.sidecar_mode, SidecarMode::ExternalOnly);
         assert_eq!(custom.sulur.approval_timeout_secs, 120);
         assert_eq!(custom.sulur.default_scope, "shared");
+        assert!(!custom.herdr.auto_install_opencode_plugin);
+        assert_eq!(custom.herdr.stream_debounce_ms, 1_500);
+        assert_eq!(custom.herdr.stream_tail_chars, 1_600);
+        assert_eq!(
+            custom.herdr.opencode_config_dir,
+            Some(PathBuf::from("/tmp/opencode-cfg"))
+        );
+        assert_eq!(
+            custom.herdr.opencode_state_dir,
+            Some(PathBuf::from("/tmp/opencode-state"))
+        );
     }
 }

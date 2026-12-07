@@ -703,3 +703,130 @@ async fn sulur_bridge_recall_serializes_recall_channel_flags_and_on_idle_trigger
     drop(reqs);
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn t005_recall_serializes_all_nine_recall_channel_flags() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_port, recorded, shutdown) = spawn_mock_sulur_server(tmp.path(), false).await;
+
+    let mut cfg = test_config(tmp.path(), SidecarMode::ExternalOnly);
+    cfg.recall_channels = RecallChannelFlags {
+        lexical: true,
+        semantic: false,
+        entity: true,
+        temporal: false,
+        graph_proximity: false,
+        late_interaction: true,
+        dream_augmented: true,
+        propagation: true,
+        explain: true,
+    };
+
+    let bridge = SulurBridge::new(cfg);
+    bridge
+        .recall("verify all 9 channel flags", Some("ws:memory:zeroclaw"), 5, true, false)
+        .await
+        .expect("recall wire op succeeds");
+
+    let reqs = recorded.lock().await;
+    let recall_req = reqs
+        .iter()
+        .find(|r| r.op.as_deref() == Some("recall"))
+        .expect("recall request recorded");
+    let channels = recall_req
+        .params
+        .as_ref()
+        .and_then(|p| p.get("channels"))
+        .and_then(Value::as_object)
+        .expect("params.channels object serialized");
+
+    assert_eq!(channels.get("lexical").and_then(Value::as_bool), Some(true));
+    assert_eq!(channels.get("semantic").and_then(Value::as_bool), Some(false));
+    assert_eq!(channels.get("entity").and_then(Value::as_bool), Some(true));
+    assert_eq!(channels.get("temporal").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        channels.get("graph_proximity").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        channels.get("late_interaction").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        channels.get("dream_augmented").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        channels.get("propagation").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(channels.get("explain").and_then(Value::as_bool), Some(true));
+
+    drop(reqs);
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn t005_on_idle_tracks_per_session_quiescence_before_dream_and_wiki_sync() {
+    use zeroclaw_harness::HarnessLifecycleHooks;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws1 = tmp.path().join("ws1");
+    let ws2 = tmp.path().join("ws2");
+    std::fs::create_dir_all(&ws1).expect("create ws1");
+    std::fs::create_dir_all(&ws2).expect("create ws2");
+
+    let (_port, recorded, shutdown) = spawn_mock_sulur_server(tmp.path(), false).await;
+
+    let mut cfg = test_config(tmp.path(), SidecarMode::ExternalOnly);
+    cfg.dream_trigger.idle_debounce_secs = 1;
+    cfg.dream_trigger.run_wiki_sync = true;
+
+    let bridge = Arc::new(SulurBridge::new(cfg));
+    let mgr = SulurLifecycleManager::new(Arc::clone(&bridge));
+
+    // Session 1 starts a turn and remains mid-turn (on_after_turn NOT called yet).
+    mgr.on_before_turn_with_workspace("ws:memory:zeroclaw", "sess-active", &ws1, "prompt 1")
+        .await
+        .expect("sess-active before turn succeeds");
+
+    // Session 2 starts and finishes its turn.
+    mgr.on_before_turn_with_workspace("ws:memory:zeroclaw", "sess-done", &ws2, "prompt 2")
+        .await
+        .expect("sess-done before turn succeeds");
+    mgr.on_after_turn("ws:memory:zeroclaw", "sess-done", "sess-done summary")
+        .await
+        .expect("sess-done after turn succeeds");
+
+    // Wait past idle_debounce_secs (1s): sess-active is still mid-turn, so on_idle MUST suppress dream_control.
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    mgr.on_idle().await.expect("on_idle succeeds while suppressed");
+
+    {
+        let reqs = recorded.lock().await;
+        assert!(
+            !reqs.iter().any(|r| r.op.as_deref() == Some("dream_control")),
+            "dream_control must NOT fire while sess-active is still mid-turn"
+        );
+    }
+
+    // Complete sess-active, wait past idle_debounce_secs, and verify dream_control + wiki_sync fire.
+    mgr.on_after_turn("ws:memory:zeroclaw", "sess-active", "sess-active summary")
+        .await
+        .expect("sess-active after turn succeeds");
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    mgr.on_idle().await.expect("on_idle succeeds when all quiescent");
+
+    let reqs = recorded.lock().await;
+    assert!(
+        reqs.iter().any(|r| r.op.as_deref() == Some("dream_control")),
+        "dream_control must fire once all sessions are idle"
+    );
+    assert!(
+        reqs.iter().any(|r| r.op.as_deref() == Some("wiki_sync")),
+        "wiki_sync must fire after dream_control"
+    );
+
+    drop(reqs);
+    let _ = shutdown.send(());
+}

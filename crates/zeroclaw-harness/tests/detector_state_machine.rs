@@ -490,3 +490,156 @@ fn parses_herdr_json_rpc_report_agent_and_session_envelopes() {
     assert!(sess_ev.is_empty());
     assert_eq!(sm.phase(), HarnessSessionPhase::Thinking);
 }
+
+#[test]
+fn parses_omp_pi_message_and_session_file_and_validates_agent_session_id() {
+    // 1. omp/pi payload parity: optional `message` and `session_file` in HerdrJsonRpcParams
+    // populate `detail` cleanly when `detail` is omitted.
+    let omp_frame = IpcStateMessage::parse_ndjson_line(
+        r#"{"id":"omp:1","method":"pane.report_agent","params":{"pane_id":"pane-omp","source":"omp","state":"blocked","message":"Allow bash execution?","session_file":"/tmp/omp-session.jsonl"}}"#,
+    )
+    .expect("parse omp json-rpc frame with message and session_file");
+    assert_eq!(omp_frame.pane_id, "pane-omp");
+    assert_eq!(omp_frame.state, RawDetectedState::Blocked);
+    assert_eq!(
+        omp_frame.detail.as_deref(),
+        Some("Allow bash execution?"),
+        "omp/pi `message` must populate `detail` when `detail` is absent"
+    );
+
+    // 2. Valid agent_session_id up to 256 chars without control chars is accepted.
+    let max_valid_id = "s".repeat(256);
+    let valid_json = format!(
+        r#"{{"id":"ok:256","method":"pane.report_agent_session","params":{{"pane_id":"pane-1","agent_session_id":"{max_valid_id}"}}}}"#
+    );
+    let parsed_valid =
+        IpcStateMessage::parse_ndjson_line(&valid_json).expect("256-char session id is valid");
+    assert_eq!(
+        parsed_valid.agent_session_id.as_deref(),
+        Some(max_valid_id.as_str())
+    );
+
+    // 3. Invalid agent_session_id values MUST be rejected:
+    // - empty string
+    assert!(
+        IpcStateMessage::parse_ndjson_line(
+            r#"{"id":"bad:empty","method":"pane.report_agent_session","params":{"pane_id":"pane-1","agent_session_id":""}}"#,
+        )
+        .is_err(),
+        "empty agent_session_id must be rejected"
+    );
+    // - > 256 chars
+    let too_long_id = "x".repeat(257);
+    let too_long_json = format!(
+        r#"{{"id":"bad:len","method":"pane.report_agent_session","params":{{"pane_id":"pane-1","agent_session_id":"{too_long_id}"}}}}"#
+    );
+    assert!(
+        IpcStateMessage::parse_ndjson_line(&too_long_json).is_err(),
+        "257-char agent_session_id must be rejected"
+    );
+    // - control characters (e.g. \u0007 or \n)
+    assert!(
+        IpcStateMessage::parse_ndjson_line(
+            r#"{"pane_id":"pane-1","state":"idle","event":"session.idle","agent_session_id":"bad\u0007id"}"#,
+        )
+        .is_err(),
+        "control characters in agent_session_id must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn live_herdr_ipc_sends_immediate_json_acks_for_valid_and_malformed_frames() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio_util::sync::CancellationToken;
+    use zeroclaw_harness::detector::HerdrIpcListener;
+
+    let cancel = CancellationToken::new();
+    let mut listener = HerdrIpcListener::bind("ipc-ack-1", cancel.clone()).expect("bind IPC");
+    let endpoint = listener.endpoint_path().to_string();
+
+    let client_task = zeroclaw_spawn::spawn!(async move {
+        #[cfg(windows)]
+        let stream = {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            loop {
+                match ClientOptions::new().open(&endpoint) {
+                    Ok(c) => break c,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+        };
+        #[cfg(unix)]
+        let stream = tokio::net::UnixStream::connect(&endpoint)
+            .await
+            .expect("connect unix ipc");
+
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut ack_lines = BufReader::new(read_half).lines();
+
+        // 1. Valid frame with id -> {"id":"ack-ok-1","ok":true}
+        write_half
+            .write_all(
+                br#"{"id":"ack-ok-1","method":"pane.report_agent","params":{"pane_id":"ipc-ack-1","state":"working","agent_session_id":"ses-1"}}
+"#,
+            )
+            .await
+            .expect("write valid frame");
+        write_half.flush().await.expect("flush valid");
+        let ack1 = tokio::time::timeout(std::time::Duration::from_secs(2), ack_lines.next_line())
+            .await
+            .expect("ack1 timeout")
+            .expect("ack1 io")
+            .expect("ack1 line");
+        let ack1_val: serde_json::Value = serde_json::from_str(&ack1).expect("ack1 json");
+        assert_eq!(ack1_val["id"], "ack-ok-1");
+        assert_eq!(ack1_val["ok"], true);
+
+        // 2. Unsupported method with id -> {"id":"ack-err-1","ok":false}
+        write_half
+            .write_all(
+                br#"{"id":"ack-err-1","method":"pane.unsupported","params":{"pane_id":"ipc-ack-1"}}
+"#,
+            )
+            .await
+            .expect("write unsupported frame");
+        write_half.flush().await.expect("flush unsupported");
+        let ack2 = tokio::time::timeout(std::time::Duration::from_secs(2), ack_lines.next_line())
+            .await
+            .expect("ack2 timeout")
+            .expect("ack2 io")
+            .expect("ack2 line");
+        let ack2_val: serde_json::Value = serde_json::from_str(&ack2).expect("ack2 json");
+        assert_eq!(ack2_val["id"], "ack-err-1");
+        assert_eq!(ack2_val["ok"], false);
+
+        // 3. Malformed state with id -> {"id":"ack-err-2","ok":false}
+        write_half
+            .write_all(
+                br#"{"id":"ack-err-2","method":"pane.report_agent","params":{"pane_id":"ipc-ack-1","state":"bogus"}}
+"#,
+            )
+            .await
+            .expect("write malformed frame");
+        write_half.flush().await.expect("flush malformed");
+        let ack3 = tokio::time::timeout(std::time::Duration::from_secs(2), ack_lines.next_line())
+            .await
+            .expect("ack3 timeout")
+            .expect("ack3 io")
+            .expect("ack3 line");
+        let ack3_val: serde_json::Value = serde_json::from_str(&ack3).expect("ack3 json");
+        assert_eq!(ack3_val["id"], "ack-err-2");
+        assert_eq!(ack3_val["ok"], false);
+    });
+
+    let msg = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        listener.receiver_mut().recv(),
+    )
+    .await
+    .expect("timeout receiving valid IPC")
+    .expect("valid IPC message");
+    assert_eq!(msg.agent_session_id.as_deref(), Some("ses-1"));
+
+    client_task.await.expect("client task");
+    cancel.cancel();
+}
