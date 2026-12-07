@@ -342,4 +342,73 @@ mod tests {
         assert_eq!(config.timeout_secs, 600);
         assert_eq!(config.max_output_bytes, 2_097_152);
     }
+
+    #[cfg(feature = "herdr-sulur-harness")]
+    mod harness_pty_delegation_tests {
+        use super::*;
+        use zeroclaw_harness::discord_commands::SessionRegistry;
+        use zeroclaw_harness::pty_runner::PtySessionHandle;
+
+        struct PanickingLegacyExecutor;
+
+        #[async_trait]
+        impl CodingCliExecutor for PanickingLegacyExecutor {
+            async fn output(
+                &self,
+                _cmd: CodingCliCommand,
+            ) -> Result<std::process::Output, CodingCliExecutionError> {
+                panic!("legacy DirectCodingCliExecutor must NOT be called when herdr-sulur-harness is active");
+            }
+        }
+
+        #[tokio::test]
+        async fn opencode_cli_delegates_opencode_v2_turn_to_harness_pty_and_session_registry() {
+            let registry = Arc::new(SessionRegistry::new());
+            let tool = OpenCodeCliTool::new_with_harness(
+                test_security(AutonomyLevel::Full),
+                test_config(),
+                Arc::new(PanickingLegacyExecutor),
+                Arc::clone(&registry),
+            );
+            assert!(
+                tool.uses_harness_pty::<PtySessionHandle>(),
+                "OpenCodeCliTool must delegate to PtySessionHandle when herdr-sulur-harness is enabled"
+            );
+            let result = tool
+                .execute(json!({
+                    "prompt": "inspect workspace",
+                    "runtime": "opencode"
+                }))
+                .await
+                .expect("harness PTY delegation should return ToolResult");
+            assert!(
+                !registry.list_sessions().is_empty(),
+                "SessionRegistry must track the delegated opencode v2 PTY session"
+            );
+            let _ = result;
+        }
+
+        #[tokio::test]
+        async fn opencode_cli_delegates_agy_turn_to_harness_pty_and_session_registry() {
+            let registry = Arc::new(SessionRegistry::new());
+            let tool = OpenCodeCliTool::new_with_harness(
+                test_security(AutonomyLevel::Full),
+                test_config(),
+                Arc::new(PanickingLegacyExecutor),
+                Arc::clone(&registry),
+            );
+            let result = tool
+                .execute(json!({
+                    "prompt": "inspect workspace",
+                    "runtime": "agy"
+                }))
+                .await
+                .expect("harness PTY delegation for agy should return ToolResult");
+            assert!(
+                !registry.list_sessions().is_empty(),
+                "SessionRegistry must track the delegated agy PTY session"
+            );
+            let _ = result;
+        }
+    }
 }

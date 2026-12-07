@@ -362,7 +362,7 @@ mod harness_tests {
     }
 
     #[tokio::test]
-    async fn config_memory_falls_back_gracefully_when_sulur_sidecar_offline() {
+    async fn config_memory_returns_sulur_wire_and_spools_when_sulur_sidecar_offline() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let mut config = Config {
             data_dir: tmp.path().join("data"),
@@ -385,8 +385,146 @@ mod harness_tests {
                 agent_alias: "default",
             })
             .await
-            .expect("offline sidecar must fall back gracefully");
-        assert_ne!(mem.name(), "sulur-wire");
+            .expect("enabled harness.sulur must always return SulurWireMemory");
+        assert_eq!(mem.name(), "sulur-wire");
+
+        mem.store(
+            "offline_key",
+            "offline write should spool",
+            zeroclaw_api::memory_traits::MemoryCategory::Core,
+            Some("sess-offline"),
+        )
+        .await
+        .expect("offline store must spill to .spool.jsonl");
+
+        let norm = zeroclaw_harness::sulur_bridge::normalize_db_path(
+            &config.harness.sulur.db_path.to_string_lossy(),
+        );
+        let spool_path = zeroclaw_harness::sulur_bridge::canonical_spool_path(
+            &norm,
+            &config.harness.sulur.spool,
+        );
+        let spool_raw = std::fs::read_to_string(&spool_path).expect("read .spool.jsonl");
+        assert!(spool_raw.contains("offline write should spool"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_harness_lifecycle_executes_live_lifecycle_hooks_end_to_end() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use zeroclaw_harness::HarnessLifecycleHooks;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("sulur-lifecycle.db");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let _ = listener.set_nonblocking(false);
+        let port = listener.local_addr().expect("addr").port();
+        let norm = zeroclaw_harness::sulur_bridge::normalize_db_path(&db_path.to_string_lossy());
+        let sidecar = format!("{norm}.daemon.json");
+        std::fs::write(
+            &sidecar,
+            serde_json::json!({
+                "host": "127.0.0.1",
+                "port": port,
+                "token": "test-tok",
+                "db_path": norm,
+                "protocol": "akar-json-v1",
+                "pid": 1,
+                "started_at": 1.0
+            })
+            .to_string(),
+        )
+        .expect("write sidecar");
+
+        let ops = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let ops_clone = std::sync::Arc::clone(&ops);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::clone(&stop);
+        let server_thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let ops_inner = std::sync::Arc::clone(&ops_clone);
+                std::thread::spawn(move || {
+                    let mut len_buf = [0_u8; 4];
+                    if stream.read_exact(&mut len_buf).is_err() {
+                        return;
+                    }
+                    let len = u32::from_le_bytes(len_buf) as usize;
+                    let mut buf = vec![0_u8; len];
+                    if stream.read_exact(&mut buf).is_err() {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
+                    let op = req
+                        .get("op")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    ops_inner.lock().push(op.clone());
+                    let resp = match op.as_str() {
+                        "ping" => serde_json::json!({ "success": true, "message": "pong" }),
+                        "briefing" => {
+                            serde_json::json!({ "success": true, "message": "## Rules\n- Keep clean" })
+                        }
+                        _ => serde_json::json!({ "success": true, "rows": [] }),
+                    };
+                    let body = serde_json::to_vec(&resp).expect("serialize");
+                    let out_len = (body.len() as u32).to_le_bytes();
+                    let _ = stream.write_all(&out_len);
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        let mut cfg = zeroclaw_config::harness::SulurHarnessConfig {
+            enabled: true,
+            db_path,
+            sidecar_mode: SidecarMode::ExternalOnly,
+            default_scope: "ws:memory:zeroclaw".to_string(),
+            ..Default::default()
+        };
+        cfg.dream_trigger.idle_debounce_secs = 0;
+        cfg.dream_trigger.run_wiki_sync = true;
+        cfg.dream_trigger.wiki_dir = Some(tmp.path().join("wiki"));
+
+        let lifecycle = shared_harness_lifecycle(&cfg);
+        assert!(lifecycle.is_enabled());
+        assert!(lifecycle.manager().is_some());
+
+        lifecycle
+            .on_session_start("ws:memory:zeroclaw", "sess-live-1")
+            .await
+            .expect("on_session_start");
+        let injected = lifecycle
+            .on_before_turn_with_workspace("ws:memory:zeroclaw", "sess-live-1", tmp.path(), "hi")
+            .await
+            .expect("on_before_turn_with_workspace");
+        assert!(injected.is_some());
+        lifecycle
+            .on_after_turn("ws:memory:zeroclaw", "sess-live-1", "turn done")
+            .await
+            .expect("on_after_turn");
+        lifecycle.on_idle().await.expect("on_idle");
+
+        let recorded_ops = ops.lock().clone();
+        assert!(recorded_ops.iter().any(|op| op == "ping"));
+        assert!(recorded_ops.iter().any(|op| op == "briefing"));
+        assert!(recorded_ops.iter().any(|op| op == "remember"));
+        assert!(recorded_ops.iter().any(|op| op == "dream_control"));
+        assert!(recorded_ops.iter().any(|op| op == "wiki_sync"));
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = server_thread.join();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
