@@ -246,6 +246,8 @@ pub struct SessionIdleState {
     pub last_activity_ms: u64,
     /// `true` while a turn is in-flight (`on_before_turn*` without matching `on_after_turn`).
     pub active_turn: bool,
+    /// Latest validated external sub-agent session ID (`opencode --session` / `agy --conversation`).
+    pub agent_session_id: Option<String>,
 }
 
 /// Thread-safe per-session tracker determining when all managed sessions are quiescent.
@@ -258,12 +260,16 @@ impl SessionIdleTracker {
     /// Record that `session_id` has started an active turn in `workspace_path`.
     pub fn mark_turn_started(&self, session_id: &str, workspace_path: &Path, now_ms: u64) {
         let mut guard = self.sessions.lock();
+        let existing_agent_session_id = guard
+            .get(session_id)
+            .and_then(|s| s.agent_session_id.clone());
         guard.insert(
             session_id.to_string(),
             SessionIdleState {
                 workspace_path: workspace_path.to_path_buf(),
                 last_activity_ms: now_ms,
                 active_turn: true,
+                agent_session_id: existing_agent_session_id,
             },
         );
     }
@@ -281,9 +287,42 @@ impl SessionIdleTracker {
                     workspace_path: PathBuf::from("."),
                     last_activity_ms: now_ms,
                     active_turn: false,
+                    agent_session_id: None,
                 },
             );
         }
+    }
+
+    /// Validate and store the external `agent_session_id` for `session_id`.
+    /// Returns `true` if `agent_session_id` passed [`crate::detector::validate_agent_session_id`].
+    pub fn set_agent_session_id(&self, session_id: &str, agent_session_id: &str) -> bool {
+        let Ok(valid) = crate::detector::validate_agent_session_id(agent_session_id) else {
+            return false;
+        };
+        let mut guard = self.sessions.lock();
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.agent_session_id = Some(valid.to_string());
+        } else {
+            guard.insert(
+                session_id.to_string(),
+                SessionIdleState {
+                    workspace_path: PathBuf::from("."),
+                    last_activity_ms: now_epoch_ms(),
+                    active_turn: false,
+                    agent_session_id: Some(valid.to_string()),
+                },
+            );
+        }
+        true
+    }
+
+    /// Return the latest validated `agent_session_id` for `session_id`, if any.
+    #[must_use]
+    pub fn agent_session_id(&self, session_id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .get(session_id)
+            .and_then(|s| s.agent_session_id.clone())
     }
 
     /// Snapshot per-session idle durations (`None` when a session is mid-turn).
@@ -493,9 +532,10 @@ impl SulurLifecycleManager {
         })
     }
 
-    /// Execute deterministic Post-Turn capture (`T023`):
-    /// sanitizes & redacts tokens/secrets, records summary (`remember`) and optional structured
-    /// `CasPatchOperation` diffs, falling back atomically to `.spool.jsonl` on timeout/outage.
+    /// Execute deterministic Post-Turn capture (`T023` + `T039`):
+    /// sanitizes & redacts tokens/secrets, records summary (`remember`), persists any validated
+    /// `agent_session_id` metadata, and applies optional structured `CasPatchOperation` diffs,
+    /// falling back atomically to `.spool.jsonl` on timeout/outage.
     ///
     /// # Errors
     /// Fails loudly on explicit CAS precondition conflict (`expected_content_hash`/`expected_revision_id`),
@@ -509,7 +549,41 @@ impl SulurLifecycleManager {
         cas_patches: &[CasPatchOperation],
         modified_files: &[String],
     ) -> HarnessResult<()> {
+        self.record_turn_with_session_metadata(
+            scope,
+            session_id,
+            profile,
+            None,
+            summary,
+            cas_patches,
+            modified_files,
+        )
+        .await
+    }
+
+    /// Execute deterministic Post-Turn capture with explicit optional `agent_session_id`
+    /// resume metadata (`T039`).
+    ///
+    /// # Errors
+    /// Fails loudly on explicit CAS precondition conflict (`expected_content_hash`/`expected_revision_id`),
+    /// or if both wire write and `.spool.jsonl` write fail.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_turn_with_session_metadata(
+        &self,
+        scope: &str,
+        session_id: &str,
+        profile: Option<&str>,
+        agent_session_id: Option<&str>,
+        summary: &str,
+        cas_patches: &[CasPatchOperation],
+        modified_files: &[String],
+    ) -> HarnessResult<()> {
         self.touch_activity();
+        if let Some(raw_id) = agent_session_id {
+            let _ = self.session_tracker.set_agent_session_id(session_id, raw_id);
+        }
+        let persisted_agent_session_id = self.session_tracker.agent_session_id(session_id);
+
         let effective_scope = if scope.trim().is_empty() {
             self.bridge.config().default_scope.as_str()
         } else {
@@ -521,7 +595,11 @@ impl SulurLifecycleManager {
         } else {
             format!("\nModified files: {}", modified_files.join(", "))
         };
-        let combined = format!("{summary}{files_suffix}");
+        let session_meta_suffix = match persisted_agent_session_id {
+            Some(ref id) => format!("\nAgent session ID: {id}"),
+            None => String::new(),
+        };
+        let combined = format!("{summary}{files_suffix}{session_meta_suffix}");
         if !combined.trim().is_empty() {
             let _wrote_wire = self
                 .bridge
@@ -699,4 +777,53 @@ fn now_epoch_ms() -> u64 {
             .as_millis(),
     )
     .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use zeroclaw_config::schema::{SidecarMode, SulurHarnessConfig};
+
+    #[tokio::test]
+    async fn record_turn_persists_validated_agent_session_id_metadata() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = SulurHarnessConfig {
+            enabled: true,
+            db_path: tmp.path().join("sulur-db"),
+            sidecar_mode: SidecarMode::ExternalOnly,
+            connect_timeout_ms: 50,
+            request_timeout_ms: 50,
+            ..SulurHarnessConfig::default()
+        };
+        let bridge = Arc::new(SulurBridge::new(cfg));
+        let mgr = SulurLifecycleManager::new(Arc::clone(&bridge));
+
+        // Invalid control-char ID must be rejected.
+        assert!(!mgr.session_tracker().set_agent_session_id("sess-1", "bad\nid"));
+        assert_eq!(mgr.session_tracker().agent_session_id("sess-1"), None);
+
+        // Valid ID passed to record_turn_with_session_metadata must be tracked and spooled.
+        mgr.record_turn_with_session_metadata(
+            "ws:memory:zeroclaw",
+            "sess-1",
+            Some("opencode"),
+            Some("ses_resume_987"),
+            "Completed refactor",
+            &[],
+            &["src/lib.rs".to_string()],
+        )
+        .await
+        .expect("record_turn_with_session_metadata spools cleanly");
+
+        assert_eq!(
+            mgr.session_tracker().agent_session_id("sess-1").as_deref(),
+            Some("ses_resume_987")
+        );
+        let spool = std::fs::read_to_string(bridge.spool_path()).expect("spool file written");
+        assert!(
+            spool.contains("Agent session ID: ses_resume_987"),
+            "spool payload must persist validated agent_session_id: {spool}"
+        );
+    }
 }

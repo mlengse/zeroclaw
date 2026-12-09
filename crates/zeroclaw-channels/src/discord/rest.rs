@@ -164,8 +164,57 @@ async fn extract_message_id(resp: reqwest::Response) -> anyhow::Result<String> {
         })
 }
 
+/// Outcome of a Discord message edit request, surfacing HTTP 429 rate-limit backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscordEditOutcome {
+    Updated,
+    RateLimited { retry_after_ms: u64 },
+}
+
+/// Per-channel monotonic backoff deadline for Discord HTTP 429 rate-limit responses.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DiscordRateLimitBackoff {
+    deadline: Option<std::time::Instant>,
+}
+
+impl DiscordRateLimitBackoff {
+    /// Returns `true` when `now` is strictly before the recorded 429 backoff deadline.
+    pub(crate) fn is_rate_limited_at(&self, now: std::time::Instant) -> bool {
+        self.deadline.is_some_and(|d| now < d)
+    }
+
+    /// Advance the backoff deadline to at least `now + retry_after` (never shrinking an existing later deadline).
+    pub(crate) fn record_429_at(
+        &mut self,
+        now: std::time::Instant,
+        retry_after: std::time::Duration,
+    ) {
+        let candidate = now + retry_after;
+        self.deadline = Some(match self.deadline {
+            Some(existing) if existing > candidate => existing,
+            _ => candidate,
+        });
+    }
+}
+
+/// Parse Discord's `Retry-After` or `X-RateLimit-Reset-After` header (in seconds) into milliseconds.
+pub(crate) fn parse_discord_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get("Retry-After")
+        .or_else(|| headers.get("X-RateLimit-Reset-After"))
+        .and_then(|v| v.to_str().ok())?;
+    let secs: f64 = raw.trim().parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ms = (secs * 1_000.0).ceil() as u64;
+    Some(ms)
+}
+
 /// Edit an existing Discord message with content only. A thin adapter over
 /// [`edit_discord_message_payload`].
+#[allow(dead_code)]
 pub(crate) async fn edit_discord_message(
     client: &reqwest::Client,
     bot_token: &str,
@@ -183,6 +232,25 @@ pub(crate) async fn edit_discord_message(
     .await
 }
 
+/// Edit an existing Discord message with content only, returning [`DiscordEditOutcome`]
+/// so callers can advance rate-limit backoff on HTTP 429.
+pub(crate) async fn edit_discord_message_with_outcome(
+    client: &reqwest::Client,
+    bot_token: &str,
+    channel_id: &str,
+    message_id: &str,
+    content: &str,
+) -> anyhow::Result<DiscordEditOutcome> {
+    edit_discord_message_payload_with_outcome(
+        client,
+        bot_token,
+        channel_id,
+        message_id,
+        &DiscordOutgoing::text(content),
+    )
+    .await
+}
+
 pub(crate) async fn edit_discord_message_payload(
     client: &reqwest::Client,
     bot_token: &str,
@@ -190,6 +258,20 @@ pub(crate) async fn edit_discord_message_payload(
     message_id: &str,
     payload: &DiscordOutgoing,
 ) -> anyhow::Result<()> {
+    let _ = edit_discord_message_payload_with_outcome(
+        client, bot_token, channel_id, message_id, payload,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn edit_discord_message_payload_with_outcome(
+    client: &reqwest::Client,
+    bot_token: &str,
+    channel_id: &str,
+    message_id: &str,
+    payload: &DiscordOutgoing,
+) -> anyhow::Result<DiscordEditOutcome> {
     let url = format!("https://discord.com/api/v10/channels/{channel_id}/messages/{message_id}");
     let body = payload.to_rest_json();
 
@@ -201,12 +283,14 @@ pub(crate) async fn edit_discord_message_payload(
         .await?;
 
     if resp.status().as_u16() == 429 {
+        let retry_after_ms = parse_discord_retry_after_ms(resp.headers()).unwrap_or(1_000);
         ::zeroclaw_log::record!(
             DEBUG,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-            "edit message rate-limited (429), skipping update"
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"retry_after_ms": retry_after_ms})),
+            "edit message rate-limited (429), recording backoff"
         );
-        return Ok(());
+        return Ok(DiscordEditOutcome::RateLimited { retry_after_ms });
     }
 
     if !resp.status().is_success() {
@@ -218,7 +302,7 @@ pub(crate) async fn edit_discord_message_payload(
         anyhow::bail!("edit message failed ({status}): {err}");
     }
 
-    Ok(())
+    Ok(DiscordEditOutcome::Updated)
 }
 
 /// Delete a Discord message.
@@ -277,4 +361,46 @@ pub(crate) fn discord_reaction_url(channel_id: &str, message_id: &str, emoji: &s
     format!(
         "https://discord.com/api/v10/channels/{channel_id}/messages/{raw_id}/reactions/{encoded_emoji}/@me"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn parses_discord_retry_after_and_reset_after_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("Retry-After", HeaderValue::from_static("2.5"));
+        assert_eq!(parse_discord_retry_after_ms(&headers), Some(2_500));
+
+        let mut reset_only = HeaderMap::new();
+        reset_only.insert("X-RateLimit-Reset-After", HeaderValue::from_static("1.25"));
+        assert_eq!(parse_discord_retry_after_ms(&reset_only), Some(1_250));
+
+        let mut both = HeaderMap::new();
+        both.insert("Retry-After", HeaderValue::from_static("3"));
+        both.insert("X-RateLimit-Reset-After", HeaderValue::from_static("1"));
+        assert_eq!(parse_discord_retry_after_ms(&both), Some(3_000));
+
+        let empty = HeaderMap::new();
+        assert_eq!(parse_discord_retry_after_ms(&empty), None);
+    }
+
+    #[test]
+    fn rate_limit_backoff_deadline_advances_and_blocks_retries_until_elapsed() {
+        let mut backoff = DiscordRateLimitBackoff::default();
+        let now = Instant::now();
+        assert!(!backoff.is_rate_limited_at(now));
+
+        backoff.record_429_at(now, Duration::from_millis(1_500));
+        assert!(backoff.is_rate_limited_at(now + Duration::from_millis(500)));
+        assert!(backoff.is_rate_limited_at(now + Duration::from_millis(1_499)));
+        assert!(!backoff.is_rate_limited_at(now + Duration::from_millis(1_500)));
+
+        // A shorter 429 must not shrink an already-later deadline.
+        backoff.record_429_at(now + Duration::from_millis(100), Duration::from_millis(200));
+        assert!(backoff.is_rate_limited_at(now + Duration::from_millis(1_499)));
+    }
 }

@@ -109,6 +109,8 @@ pub struct DiscordChannel {
     multi_message_delay_ms: u64,
     /// Per-channel rate-limit tracking for draft edits.
     last_draft_edit: Mutex<HashMap<String, std::time::Instant>>,
+    /// Per-channel HTTP 429 backoff deadline for draft edits.
+    draft_rate_limit_backoff: Mutex<HashMap<String, DiscordRateLimitBackoff>>,
     /// Exact confirmed-delivered frame prefix per recipient in MultiMessage
     /// mode. The confirmed byte offset is derived as `prefix.len()`; keeping
     /// the bytes themselves (not just a count) lets `update_draft` detect and
@@ -193,6 +195,7 @@ impl DiscordChannel {
             draft_update_interval_ms: 1000,
             multi_message_delay_ms: 800,
             last_draft_edit: Mutex::new(HashMap::new()),
+            draft_rate_limit_backoff: Mutex::new(HashMap::new()),
             multi_message_confirmed_prefix: Mutex::new(HashMap::new()),
             multi_message_thread_ts: Mutex::new(HashMap::new()),
             stall_timeout_secs: 0,
@@ -233,6 +236,21 @@ impl DiscordChannel {
     #[cfg(feature = "herdr-sulur-harness")]
     pub fn harness_registry(&self) -> &zeroclaw_harness::SessionRegistry {
         &self.harness_registry
+    }
+
+    /// Handle a `harness:restart:<session_id>` `One-Click Restart` button interaction.
+    #[cfg(feature = "herdr-sulur-harness")]
+    pub async fn handle_harness_restart_interaction(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<String> {
+        let outcome = zeroclaw_harness::discord_commands::restart_session_with_resume(
+            &self.harness_registry,
+            session_id,
+            self.harness_lifecycle.as_deref(),
+        )
+        .await?;
+        Ok(outcome.user_notice)
     }
 
     /// Spawn `run_discord_event_bridge` for an active [`zeroclaw_harness::PtySessionHandle`].
@@ -2487,6 +2505,7 @@ impl Channel for DiscordChannel {
                                     let slash_command_scope = self.slash_command_scope;
                                     let guild_ids = self.guild_ids.clone();
                                     zeroclaw_spawn::spawn!(async move {
+                                        #[allow(unused_mut)]
                                         let mut specs = match resolver {
                                             Some(resolve) => {
                                                 match tokio::task::spawn_blocking(move || resolve()).await {
@@ -2850,6 +2869,56 @@ impl Channel for DiscordChannel {
                                     .and_then(serde_json::Value::as_str)
                                     .unwrap_or("")
                                     .to_string();
+
+                                #[cfg(feature = "herdr-sulur-harness")]
+                                if let Some(session_id) = custom_id_raw.strip_prefix("harness:restart:")
+                                    && !interaction_id.is_empty()
+                                    && !interaction_token.is_empty()
+                                    && !app_id.is_empty()
+                                {
+                                    let session_id = session_id.to_string();
+                                    let client = self.http_client();
+                                    let peers = (self.peer_resolver)();
+                                    let registry = self.harness_registry.clone();
+                                    let sulur = self.harness_lifecycle.clone();
+                                    zeroclaw_spawn::spawn!(async move {
+                                        if !crate::allowlist::is_user_allowed(
+                                            &peers,
+                                            &user_id,
+                                            crate::allowlist::Match::Sensitive,
+                                        ) {
+                                            let msg = i18n::get_required_cli_string(
+                                                "channel-discord-interaction-unauthorized",
+                                            );
+                                            let _ = discord_reject_interaction(
+                                                &client,
+                                                &interaction_id,
+                                                &interaction_token,
+                                                &msg,
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        let notice = match zeroclaw_harness::discord_commands::restart_session_with_resume(
+                                            &registry,
+                                            &session_id,
+                                            sulur.as_deref(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(outcome) => outcome.user_notice,
+                                            Err(err) => format!("Failed to restart `{session_id}`: {err}"),
+                                        };
+                                        let _ = discord_reject_interaction(
+                                            &client,
+                                            &interaction_id,
+                                            &interaction_token,
+                                            &notice,
+                                        )
+                                        .await;
+                                    });
+                                    continue;
+                                }
 
                                 if custom_id::CustomId::parse(&custom_id_raw).is_none() {
                                     continue;
@@ -3786,10 +3855,22 @@ impl Channel for DiscordChannel {
         match self.stream_mode {
             StreamMode::Off => Ok(()),
             StreamMode::Partial => {
-                // Rate-limit edits per channel.
+                // Rate-limit edits per channel (respecting both HTTP 429 backoff and draft_update_interval_ms).
                 {
+                    let now = std::time::Instant::now();
+                    if self
+                        .draft_rate_limit_backoff
+                        .lock()
+                        .get(recipient)
+                        .is_some_and(|b| b.is_rate_limited_at(now))
+                    {
+                        return Ok(());
+                    }
                     let last_edits = self.last_draft_edit.lock();
                     if let Some(last_time) = last_edits.get(recipient) {
+                        if *last_time > now {
+                            return Ok(());
+                        }
                         let elapsed_ms =
                             u64::try_from(last_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                         if elapsed_ms < self.draft_update_interval_ms {
@@ -3814,7 +3895,7 @@ impl Channel for DiscordChannel {
                 };
 
                 let client = self.http_client();
-                match edit_discord_message(
+                match edit_discord_message_with_outcome(
                     &client,
                     &self.bot_token,
                     recipient,
@@ -3823,10 +3904,22 @@ impl Channel for DiscordChannel {
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok(DiscordEditOutcome::Updated) => {
                         self.last_draft_edit
                             .lock()
                             .insert(recipient.to_string(), std::time::Instant::now());
+                    }
+                    Ok(DiscordEditOutcome::RateLimited { retry_after_ms }) => {
+                        let now = std::time::Instant::now();
+                        let delay = std::time::Duration::from_millis(retry_after_ms);
+                        self.draft_rate_limit_backoff
+                            .lock()
+                            .entry(recipient.to_string())
+                            .or_default()
+                            .record_429_at(now, delay);
+                        self.last_draft_edit
+                            .lock()
+                            .insert(recipient.to_string(), now + delay);
                     }
                     Err(e) => {
                         ::zeroclaw_log::record!(

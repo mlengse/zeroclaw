@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use zeroclaw_api::attribution::{Attributable, ChannelKind, Role};
 use zeroclaw_api::channel::{
     ApprovalSource, AttributedApprovalResponse, Channel, ChannelApprovalRequest,
-    ChannelApprovalResponse, ChannelMessage, SendMessage,
+    ChannelApprovalResponse, ChannelGatePrompt, ChannelMessage, SendMessage,
 };
 use zeroclaw_config::harness::{
     BriefingBudgetConfig, DreamTriggerConfig, RecallChannelFlags, SidecarMode, SpoolConfig,
@@ -71,6 +71,7 @@ fn test_sulur_config(db_dir: &Path) -> SulurHarnessConfig {
 #[derive(Debug, Clone)]
 enum ScriptedApproval {
     Respond(AttributedApprovalResponse),
+    DelayThenRespond(Duration, AttributedApprovalResponse),
     DelayThenTimeout(Duration),
 }
 
@@ -79,6 +80,10 @@ struct MockDiscordChannel {
     sent_messages: Arc<Mutex<Vec<SendMessage>>>,
     approval_requests: Arc<Mutex<Vec<(String, ChannelApprovalRequest)>>>,
     scripted_approvals: Arc<Mutex<VecDeque<ScriptedApproval>>>,
+    draft_sends: Arc<Mutex<Vec<SendMessage>>>,
+    draft_updates: Arc<Mutex<Vec<(String, String, String, Instant)>>>,
+    draft_finalizes: Arc<Mutex<Vec<(String, String, String)>>>,
+    gate_prompts: Arc<Mutex<Vec<(String, ChannelGatePrompt)>>>,
 }
 
 impl MockDiscordChannel {
@@ -88,6 +93,10 @@ impl MockDiscordChannel {
             sent_messages: Arc::new(Mutex::new(Vec::new())),
             approval_requests: Arc::new(Mutex::new(Vec::new())),
             scripted_approvals: Arc::new(Mutex::new(scripted.into())),
+            draft_sends: Arc::new(Mutex::new(Vec::new())),
+            draft_updates: Arc::new(Mutex::new(Vec::new())),
+            draft_finalizes: Arc::new(Mutex::new(Vec::new())),
+            gate_prompts: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -97,6 +106,22 @@ impl MockDiscordChannel {
 
     fn approval_requests(&self) -> Vec<(String, ChannelApprovalRequest)> {
         self.approval_requests.lock().clone()
+    }
+
+    fn draft_sends(&self) -> Vec<SendMessage> {
+        self.draft_sends.lock().clone()
+    }
+
+    fn draft_updates(&self) -> Vec<(String, String, String, Instant)> {
+        self.draft_updates.lock().clone()
+    }
+
+    fn draft_finalizes(&self) -> Vec<(String, String, String)> {
+        self.draft_finalizes.lock().clone()
+    }
+
+    fn gate_prompts(&self) -> Vec<(String, ChannelGatePrompt)> {
+        self.gate_prompts.lock().clone()
     }
 }
 
@@ -125,6 +150,52 @@ impl Channel for MockDiscordChannel {
         Ok(())
     }
 
+    async fn send_draft(&self, message: &SendMessage) -> anyhow::Result<Option<String>> {
+        self.draft_sends.lock().push(message.clone());
+        Ok(Some("draft-msg-1".to_string()))
+    }
+
+    async fn update_draft(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        self.draft_updates.lock().push((
+            recipient.to_string(),
+            message_id.to_string(),
+            text.to_string(),
+            Instant::now(),
+        ));
+        Ok(())
+    }
+
+    async fn finalize_draft(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        _suppress_voice: bool,
+    ) -> anyhow::Result<()> {
+        self.draft_finalizes.lock().push((
+            recipient.to_string(),
+            message_id.to_string(),
+            text.to_string(),
+        ));
+        Ok(())
+    }
+
+    async fn send_gate_prompt(
+        &self,
+        recipient: &str,
+        prompt: &ChannelGatePrompt,
+    ) -> anyhow::Result<bool> {
+        self.gate_prompts
+            .lock()
+            .push((recipient.to_string(), prompt.clone()));
+        Ok(true)
+    }
+
     async fn request_approval(
         &self,
         _recipient: &str,
@@ -146,6 +217,10 @@ impl Channel for MockDiscordChannel {
         let next = self.scripted_approvals.lock().pop_front();
         match next {
             Some(ScriptedApproval::Respond(resp)) => Ok(Some(resp)),
+            Some(ScriptedApproval::DelayThenRespond(wait_for, resp)) => {
+                tokio::time::sleep(wait_for).await;
+                Ok(Some(resp))
+            }
             Some(ScriptedApproval::DelayThenTimeout(wait_for)) => {
                 if wait_for > timeout {
                     tokio::time::sleep(timeout).await;
@@ -882,5 +957,418 @@ async fn command_parser_slash_descriptors_mid_turn_policies_worktree_and_handoff
     assert!(ops.contains(&Some("handoff_list".into())));
     assert!(ops.contains(&Some("handoff_accept".into())));
 
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn ipc_blocked_frame_dispatches_approval_under_500ms_without_stalling_event_bridge() {
+    use tokio_util::sync::CancellationToken;
+    use zeroclaw_harness::detector::HerdrIpcListener;
+    use zeroclaw_harness::pty_runner::PtyEvent;
+
+    let temp = TempDir::new().expect("temp dir");
+    let registry_profiles =
+        CompiledProfileRegistry::load_from_dir(&detection_dir()).expect("load profiles");
+    let opencode = registry_profiles
+        .resolve("opencode")
+        .expect("opencode")
+        .clone();
+
+    let cancel = CancellationToken::new();
+    let mut listener = HerdrIpcListener::bind("t022-sess", cancel.clone()).expect("bind IPC");
+    let endpoint = listener.endpoint_path().to_string();
+
+    let writer_task = zeroclaw_spawn::spawn!(async move {
+        #[cfg(windows)]
+        let mut client = {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            loop {
+                match ClientOptions::new().open(&endpoint) {
+                    Ok(c) => break c,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        #[cfg(unix)]
+        let mut client = tokio::net::UnixStream::connect(&endpoint)
+            .await
+            .expect("connect unix ipc");
+
+        client
+            .write_all(
+                br#"{"id":"t022:1","method":"pane.report_agent","params":{"pane_id":"t022-sess","source":"herdr:opencode","state":"blocked","detail":"Allow cargo test?"}}
+"#,
+            )
+            .await
+            .expect("write blocked ipc");
+        client.flush().await.expect("flush ipc");
+    });
+
+    let ipc_msg = tokio::time::timeout(Duration::from_secs(2), listener.receiver_mut().recv())
+        .await
+        .expect("timeout receiving blocked IPC")
+        .expect("blocked IPC message");
+    writer_task.await.expect("writer task");
+
+    let mut sm = HarnessStateMachine::new("t022-sess".into(), opencode, 0, 900);
+    let ipc_events = sm.on_ipc_message(&ipc_msg, 100);
+    assert_eq!(sm.phase(), HarnessSessionPhase::AwaitingApproval);
+
+    let channel = Arc::new(MockDiscordChannel::new(vec![
+        ScriptedApproval::DelayThenRespond(
+            Duration::from_millis(800),
+            AttributedApprovalResponse::operator(ChannelApprovalResponse::Approve),
+        ),
+    ]));
+    let session_registry = SessionRegistry::new();
+    session_registry.register_session(
+        sample_session_state(
+            "t022-sess",
+            "chan-t022:thread-1",
+            SelectedAgentRuntime::DeclarativeCli("opencode".into()),
+            HarnessSessionPhase::AwaitingApproval,
+            temp.path(),
+        ),
+        None,
+    );
+
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<PtyControlCommand>(8);
+    let (ev_tx, ev_rx) = tokio::sync::broadcast::channel(64);
+    let bridge_channel: Arc<dyn Channel> = Arc::clone(&channel) as Arc<dyn Channel>;
+    let bridge_registry = session_registry.clone();
+
+    let bridge_task = zeroclaw_spawn::spawn!(async move {
+        run_discord_event_bridge(
+            bridge_channel,
+            "chan-t022:thread-1".to_string(),
+            "ws:memory:zeroclaw".to_string(),
+            ctrl_tx,
+            ev_rx,
+            Some(bridge_registry),
+            None,
+        )
+        .await;
+    });
+
+    let started = Instant::now();
+    for ev in ipc_events {
+        let _ = ev_tx.send(ev);
+    }
+    // Bursty OutputChunk traffic + subsequent PhaseChanged while approval is still pending (800ms).
+    for i in 0..20 {
+        let _ = ev_tx.send(PtyEvent::OutputChunk {
+            session_id: "t022-sess".to_string(),
+            stripped_text: format!("burst line {i}\n"),
+            timestamp_ms: 110 + i,
+        });
+    }
+    let _ = ev_tx.send(PtyEvent::PhaseChanged {
+        session_id: "t022-sess".to_string(),
+        from: HarnessSessionPhase::AwaitingApproval,
+        to: HarnessSessionPhase::Thinking,
+        reason: "resumed".to_string(),
+        timestamp_ms: 200,
+    });
+
+    // 1. Approval card must be dispatched in < 500 ms.
+    let mut card_seen = false;
+    while started.elapsed() < Duration::from_millis(500) {
+        if !channel.approval_requests().is_empty() {
+            card_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        card_seen,
+        "approval card was not dispatched within 500ms (elapsed: {:?})",
+        started.elapsed()
+    );
+
+    // 2. Subsequent PhaseChanged MUST be processed without waiting for the 800ms approval response.
+    let mut phase_updated = false;
+    let drain_deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < drain_deadline {
+        if session_registry
+            .active_session_for("chan-t022:thread-1")
+            .is_some_and(|s| s.phase == HarnessSessionPhase::Thinking)
+        {
+            phase_updated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        phase_updated,
+        "run_discord_event_bridge stalled events.recv() while awaiting slow approval response"
+    );
+
+    // 3. Approval decision eventually arrives on ctrl_rx.
+    let cmd = tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("timeout waiting for ResolveApproval")
+        .expect("ResolveApproval command");
+    assert!(matches!(
+        cmd,
+        PtyControlCommand::ResolveApproval { approved: true, .. }
+    ));
+
+    drop(ev_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), bridge_task).await;
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn rolling_single_message_streamer_debounces_caps_utf8_and_finalizes() {
+    use zeroclaw_harness::pty_runner::PtyEvent;
+
+    let temp = TempDir::new().expect("temp dir");
+    let channel = Arc::new(MockDiscordChannel::new(vec![]));
+    let session_registry = SessionRegistry::new();
+    session_registry.register_session(
+        sample_session_state(
+            "stream-sess-1",
+            "chan-stream:thread-1",
+            SelectedAgentRuntime::DeclarativeCli("opencode".into()),
+            HarnessSessionPhase::Streaming,
+            temp.path(),
+        ),
+        None,
+    );
+
+    let (ctrl_tx, _ctrl_rx) = mpsc::channel::<PtyControlCommand>(8);
+    let (ev_tx, ev_rx) = tokio::sync::broadcast::channel(256);
+    let bridge_channel: Arc<dyn Channel> = Arc::clone(&channel) as Arc<dyn Channel>;
+    let bridge_registry = session_registry.clone();
+
+    let bridge_task = zeroclaw_spawn::spawn!(async move {
+        run_discord_event_bridge(
+            bridge_channel,
+            "chan-stream:thread-1".to_string(),
+            "ws:memory:zeroclaw".to_string(),
+            ctrl_tx,
+            ev_rx,
+            Some(bridge_registry),
+            None,
+        )
+        .await;
+    });
+
+    // 1. Send > 100 KiB burst of UTF-8 OutputChunks within 400ms (< 1,200ms debounce).
+    let chunk_payload = format!("🦀 step: {}\n", "a".repeat(2_048));
+    for i in 0..55_u64 {
+        let _ = ev_tx.send(PtyEvent::OutputChunk {
+            session_id: "stream-sess-1".to_string(),
+            stripped_text: chunk_payload.clone(),
+            timestamp_ms: 100 + i * 5,
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Single rolling progress message must have been started once (`send_draft`),
+    // and `update_draft` must NOT fire faster than 1,200 ms debounce.
+    assert_eq!(
+        channel.draft_sends().len(),
+        1,
+        "expected exactly 1 rolling progress message via send_draft"
+    );
+    assert!(
+        channel.draft_updates().len() <= 1,
+        "expected <= 1 update within 300ms (< 1,200ms debounce), got {}",
+        channel.draft_updates().len()
+    );
+
+    // 2. Wait past 1,200ms debounce and send a distinct UTF-8 chunk.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    let _ = ev_tx.send(PtyEvent::OutputChunk {
+        session_id: "stream-sess-1".to_string(),
+        stripped_text: "△ final step output 🦀\n".to_string(),
+        timestamp_ms: 1_700,
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let updates = channel.draft_updates();
+    assert!(
+        !updates.is_empty(),
+        "expected update_draft after 1,200ms debounce elapsed"
+    );
+    for (_, msg_id, text, _) in &updates {
+        assert_eq!(msg_id, "draft-msg-1", "must reuse single rolling message");
+        assert!(
+            text.contains("```"),
+            "rolling output must be wrapped in markdown code fences"
+        );
+        assert!(
+            text.chars().count() <= 2_000,
+            "Discord message length exceeded 2,000 chars: {}",
+            text.chars().count()
+        );
+    }
+
+    // 3. Unchanged-frame suppression: wait 1,250ms, send empty/whitespace-only or identical redraw,
+    // verify no extra update_draft is emitted.
+    let count_before_dup = channel.draft_updates().len();
+    tokio::time::sleep(Duration::from_millis(1_250)).await;
+    let _ = ev_tx.send(PtyEvent::OutputChunk {
+        session_id: "stream-sess-1".to_string(),
+        stripped_text: String::new(),
+        timestamp_ms: 3_100,
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        channel.draft_updates().len(),
+        count_before_dup,
+        "unchanged visible tail must suppress redundant Discord edit"
+    );
+
+    // 4. CompletedIdle finalizes the rolling message.
+    let _ = ev_tx.send(PtyEvent::PhaseChanged {
+        session_id: "stream-sess-1".to_string(),
+        from: HarnessSessionPhase::Streaming,
+        to: HarnessSessionPhase::CompletedIdle,
+        reason: "turn_done".to_string(),
+        timestamp_ms: 3_200,
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !channel.draft_finalizes().is_empty() || !channel.sent_messages().is_empty(),
+        "CompletedIdle must emit final summary / finalize_draft"
+    );
+
+    drop(ev_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), bridge_task).await;
+}
+
+#[tokio::test]
+async fn abnormal_exit_emits_one_click_restart_button_and_resumes_in_original_worktree() {
+    use zeroclaw_harness::discord_commands::restart_session_with_resume;
+    use zeroclaw_harness::pty_runner::PtyEvent;
+
+    let temp = TempDir::new().expect("temp dir");
+    let db_dir = temp.path().join("sulur-resume-db");
+    std::fs::create_dir_all(&db_dir).expect("mkdir db");
+    let worktree = temp.path().join("wt-resume-1");
+    std::fs::create_dir_all(&worktree).expect("mkdir worktree");
+
+    let (_port, recorded, shutdown_tx) = spawn_mock_sulur_server(&db_dir).await;
+    let mgr = Arc::new(SulurLifecycleManager::new(Arc::new(SulurBridge::new(
+        test_sulur_config(&db_dir),
+    ))));
+
+    let channel = Arc::new(MockDiscordChannel::new(vec![]));
+    let session_registry = SessionRegistry::new();
+    let mut sess = sample_session_state(
+        "crash-resume-1",
+        "chan-resume:thread-1",
+        SelectedAgentRuntime::DeclarativeCli("opencode".into()),
+        HarnessSessionPhase::Streaming,
+        &worktree,
+    );
+    sess.agent_session_id = Some("ses_oc_99".to_string());
+    session_registry.register_session(sess, None);
+
+    let (ctrl_tx, _ctrl_rx) = mpsc::channel::<PtyControlCommand>(8);
+    let (ev_tx, ev_rx) = tokio::sync::broadcast::channel(16);
+    let bridge_channel: Arc<dyn Channel> = Arc::clone(&channel) as Arc<dyn Channel>;
+    let bridge_registry = session_registry.clone();
+    let bridge_mgr = Arc::clone(&mgr);
+
+    let bridge_task = zeroclaw_spawn::spawn!(async move {
+        run_discord_event_bridge(
+            bridge_channel,
+            "chan-resume:thread-1".to_string(),
+            "ws:memory:zeroclaw".to_string(),
+            ctrl_tx,
+            ev_rx,
+            Some(bridge_registry),
+            Some(bridge_mgr),
+        )
+        .await;
+    });
+
+    // 1. Abnormal exit emits One-Click Restart button with custom_id `harness:restart:crash-resume-1`.
+    let _ = ev_tx.send(PtyEvent::Exited {
+        session_id: "crash-resume-1".to_string(),
+        exit_code: Some(1),
+        tail_excerpt: "fatal error in child".to_string(),
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let prompts = channel.gate_prompts();
+    assert!(
+        prompts.iter().any(|(_, p)| {
+            p.reference == "harness:restart:crash-resume-1"
+                && p.choices
+                    .iter()
+                    .any(|c| c.id == "harness:restart:crash-resume-1" && c.label.contains("Restart"))
+        }),
+        "expected One-Click Restart gate prompt with custom_id harness:restart:crash-resume-1, got {prompts:#?}"
+    );
+
+    // 2. Resume opencode with captured agent_session_id in exact original worktree + Sulur context.
+    let oc_outcome = restart_session_with_resume(
+        &session_registry,
+        "crash-resume-1",
+        Some(mgr.as_ref()),
+    )
+    .await
+    .expect("resume opencode");
+    assert!(!oc_outcome.fallback_to_fresh);
+    assert_eq!(oc_outcome.worktree_path, worktree);
+    assert_eq!(
+        oc_outcome.resume_plan.expect("opencode plan").argv,
+        vec!["opencode", "--session", "ses_oc_99"]
+    );
+
+    // 3. Resume agy with captured conversation id.
+    let mut agy_sess = sample_session_state(
+        "crash-resume-agy",
+        "chan-resume:thread-2",
+        SelectedAgentRuntime::DeclarativeCli("agy".into()),
+        HarnessSessionPhase::CompletedIdle,
+        &worktree,
+    );
+    agy_sess.agent_session_id = Some("conv_agy_42".to_string());
+    session_registry.register_session(agy_sess, None);
+
+    let agy_outcome = restart_session_with_resume(
+        &session_registry,
+        "crash-resume-agy",
+        Some(mgr.as_ref()),
+    )
+    .await
+    .expect("resume agy");
+    assert!(!agy_outcome.fallback_to_fresh);
+    assert_eq!(
+        agy_outcome.resume_plan.expect("agy plan").argv,
+        vec!["agy", "--conversation", "conv_agy_42"]
+    );
+
+    // 4. Missing agent_session_id falls back gracefully to fresh session with user notice.
+    let fresh_sess = sample_session_state(
+        "crash-resume-none",
+        "chan-resume:thread-3",
+        SelectedAgentRuntime::DeclarativeCli("opencode".into()),
+        HarnessSessionPhase::CompletedIdle,
+        &worktree,
+    );
+    session_registry.register_session(fresh_sess, None);
+
+    let fresh_outcome = restart_session_with_resume(
+        &session_registry,
+        "crash-resume-none",
+        Some(mgr.as_ref()),
+    )
+    .await
+    .expect("fresh fallback");
+    assert!(fresh_outcome.fallback_to_fresh);
+    assert!(fresh_outcome.resume_plan.is_none());
+    assert!(!fresh_outcome.user_notice.is_empty());
+
+    let ops: Vec<Option<String>> = recorded.lock().iter().map(|r| r.op.clone()).collect();
+    assert!(ops.contains(&Some("remember".into())));
+
+    drop(ev_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), bridge_task).await;
     let _ = shutdown_tx.send(());
 }

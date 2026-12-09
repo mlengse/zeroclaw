@@ -675,6 +675,17 @@ pub struct PtySpawnConfig {
     pub profile: CompiledAgentProfile,
 }
 
+impl PtySpawnConfig {
+    /// Apply a validated [`crate::opencode_plugin::SessionResumePlan`], binding
+    /// `workspace_path` to the original worktree and appending resume flags (`--session` / `--conversation`).
+    #[must_use]
+    pub fn with_resume_plan(mut self, plan: &crate::opencode_plugin::SessionResumePlan) -> Self {
+        self.workspace_path = plan.worktree_path.clone();
+        self.args.extend(plan.argv.iter().skip(1).cloned());
+        self
+    }
+}
+
 /// Live handle owning control channels, event subscriptions, and graceful shutdown for a spawned PTY.
 pub struct PtySessionHandle {
     state: Arc<RwLock<PtySessionState>>,
@@ -692,6 +703,67 @@ impl PtySessionHandle {
     /// Returns [`HarnessError::Pty`] if PTY allocation or child process spawning fails,
     /// or [`HarnessError::Io`] if binding the optional IPC listener fails.
     pub fn spawn(config: PtySpawnConfig) -> HarnessResult<Self> {
+        Self::spawn_with_herdr_config(config, None)
+    }
+
+    /// Spawn a child CLI process inside the platform native PTY (`ConPTY` or `openpty`)
+    /// using an optional [`zeroclaw_config::harness::HerdrHarnessConfig`] for OpenCode
+    /// v1/v2 plugin auto-bootstrap before launching `opencode` sessions.
+    ///
+    /// When `auto_install_opencode_plugin` is `false` or bootstrap returns
+    /// [`crate::opencode_plugin::BootstrapOutcome::FallbackRegex`], logs a warning and
+    /// falls back to Tier-2 Regex detection (`HarnessStateMachine` / `CompiledAgentProfile`)
+    /// without aborting the PTY session.
+    ///
+    /// # Errors
+    /// Returns [`HarnessError::Pty`] if PTY allocation or child process spawning fails,
+    /// or [`HarnessError::Io`] if binding the optional IPC listener fails.
+    pub fn spawn_with_herdr_config(
+        config: PtySpawnConfig,
+        herdr_config: Option<&zeroclaw_config::harness::HerdrHarnessConfig>,
+    ) -> HarnessResult<Self> {
+        let is_opencode = config.profile.profile.id.eq_ignore_ascii_case("opencode")
+            || config.program.eq_ignore_ascii_case("opencode")
+            || config.program.eq_ignore_ascii_case("opencode.exe");
+        if is_opencode {
+            let default_herdr = zeroclaw_config::harness::HerdrHarnessConfig::default();
+            let effective_herdr = herdr_config.unwrap_or(&default_herdr);
+            match crate::opencode_plugin::ensure_opencode_plugin_bootstrap(effective_herdr) {
+                crate::opencode_plugin::BootstrapOutcome::Installed { .. }
+                | crate::opencode_plugin::BootstrapOutcome::AlreadyConfigured => {}
+                crate::opencode_plugin::BootstrapOutcome::DeferredV1Migration {
+                    pending_sources,
+                } => {
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(
+                            module_path!(),
+                            ::zeroclaw_log::Action::Skip,
+                        )
+                        .with_attrs(::serde_json::json!({
+                            "session_id": config.session_id,
+                            "pending_sources": pending_sources.len(),
+                        })),
+                        "opencode V1 migration deferred; falling back to Tier-2 Regex detection"
+                    );
+                }
+                crate::opencode_plugin::BootstrapOutcome::FallbackRegex { reason } => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(
+                            module_path!(),
+                            ::zeroclaw_log::Action::Skip,
+                        )
+                        .with_attrs(::serde_json::json!({
+                            "session_id": config.session_id,
+                            "reason": reason,
+                        })),
+                        "opencode plugin bootstrap skipped/failed; falling back to Tier-2 Regex detection"
+                    );
+                }
+            }
+        }
+
         let cancel = CancellationToken::new();
         let started_at_ms = now_epoch_ms();
 
@@ -741,6 +813,16 @@ impl PtySessionHandle {
                 crate::detector::normalize_herdr_socket_env(endpoint),
             );
             cmd.env(&ipc_cfg.pane_id_env_var, &config.session_id);
+        }
+        if config.profile.profile.id.eq_ignore_ascii_case("agy")
+            && !config.extra_env.contains_key("HERDR_BIN_PATH")
+        {
+            let shim_dir = std::env::temp_dir().join("zeroclaw-herdr-shim");
+            if let Ok(shim_path) = crate::opencode_plugin::ensure_agy_herdr_shim(&shim_dir) {
+                cmd.env("HERDR_BIN_PATH", shim_path);
+            } else if let Ok(exe) = std::env::current_exe() {
+                cmd.env("HERDR_BIN_PATH", exe);
+            }
         }
 
         let child = pair
