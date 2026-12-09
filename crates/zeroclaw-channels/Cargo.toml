@@ -20,6 +20,7 @@ zeroclaw-providers.workspace = true
 zeroclaw-runtime.workspace = true
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-tools = { workspace = true, optional = true }
+zeroclaw-harness = { path = "../zeroclaw-harness", optional = true }
 anyhow = "1.0"
 cap-std = "4"
 lru = "0.18.2"
@@ -284,6 +285,7 @@ channel-voice-call = ["dep:axum"]
 channel-acp-server = ["dep:zeroclaw-tools"]
 channel-matrix = ["dep:matrix-sdk", "dep:mime_guess", "dep:zeroclaw-tools"]
 voice-wake = ["dep:cpal"]
+herdr-sulur-harness = ["dep:zeroclaw-harness"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

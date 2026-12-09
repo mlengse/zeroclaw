@@ -15,6 +15,8 @@ pub struct OpenCodeCliTool {
     security: Arc<SecurityPolicy>,
     config: OpenCodeCliConfig,
     executor: Arc<dyn CodingCliExecutor>,
+    #[cfg(feature = "herdr-sulur-harness")]
+    harness_registry: Option<Arc<zeroclaw_harness::discord_commands::SessionRegistry>>,
 }
 
 impl OpenCodeCliTool {
@@ -36,6 +38,204 @@ impl OpenCodeCliTool {
             security,
             config,
             executor,
+            #[cfg(feature = "herdr-sulur-harness")]
+            harness_registry: None,
+        }
+    }
+
+    /// Construct the tool with a [`zeroclaw_harness::discord_commands::SessionRegistry`]
+    /// so managed `opencode` v2 and `agy` turns delegate to `PtySessionHandle`.
+    #[cfg(feature = "herdr-sulur-harness")]
+    pub fn new_with_harness(
+        security: Arc<SecurityPolicy>,
+        config: OpenCodeCliConfig,
+        executor: Arc<dyn CodingCliExecutor>,
+        registry: Arc<zeroclaw_harness::discord_commands::SessionRegistry>,
+    ) -> Self {
+        Self {
+            security,
+            config,
+            executor,
+            harness_registry: Some(registry),
+        }
+    }
+
+    /// Returns `true` when this tool instance delegates turns to the Herdr-Sulur PTY harness.
+    #[cfg(feature = "herdr-sulur-harness")]
+    #[must_use]
+    pub fn uses_harness_pty<T>(&self) -> bool {
+        self.harness_registry.is_some()
+    }
+
+    #[cfg(feature = "herdr-sulur-harness")]
+    async fn execute_via_harness_pty(
+        &self,
+        registry: &zeroclaw_harness::discord_commands::SessionRegistry,
+        args: &serde_json::Value,
+        prompt: &str,
+        work_dir: std::path::PathBuf,
+    ) -> anyhow::Result<ToolResult> {
+        use std::collections::BTreeMap;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use zeroclaw_harness::detector::{AgentDetectionConfig, CompiledAgentProfile};
+        use zeroclaw_harness::pty_runner::{
+            HarnessSessionPhase, PtyEvent, PtySessionHandle, PtySessionState, PtySpawnConfig,
+            SelectedAgentRuntime,
+        };
+
+        let runtime_id = match args.get("runtime").and_then(|v| v.as_str()) {
+            Some("agy") => "agy",
+            _ => "opencode",
+        };
+        let cli_args = if runtime_id == "agy" {
+            vec![prompt.to_string()]
+        } else {
+            vec!["run".to_string(), prompt.to_string()]
+        };
+        let session_id = format!("opencode-cli-{}", uuid::Uuid::new_v4());
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+
+        let initial_state = PtySessionState {
+            session_id: session_id.clone(),
+            channel_recipient: "opencode_cli".to_string(),
+            selected_runtime: SelectedAgentRuntime::DeclarativeCli(runtime_id.to_string()),
+            sulur_scope: "workspace".to_string(),
+            workspace_path: work_dir.clone(),
+            worktree_branch: None,
+            pid: None,
+            phase: HarnessSessionPhase::Idle,
+            pending_idle: None,
+            active_approval: None,
+            agent_session_id: None,
+            started_at_ms: now_ms,
+            last_output_at_ms: now_ms,
+            last_state_change_at_ms: now_ms,
+        };
+        registry.register_session(initial_state, None);
+
+        let profile_toml = format!(
+            "schema_version = 1\n\n[[profiles]]\nid = \"{runtime_id}\"\nversion = \"1.0.0\"\n"
+        );
+        let parsed: AgentDetectionConfig = toml::from_str(&profile_toml)
+            .map_err(|e| anyhow::anyhow!("invalid harness profile TOML: {e}"))?;
+        let raw_profile = parsed
+            .profiles
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing compiled profile for {runtime_id}"))?;
+        let profile = CompiledAgentProfile::compile(raw_profile)
+            .map_err(|e| anyhow::anyhow!("failed to compile harness profile: {e}"))?;
+
+        let mut extra_env = BTreeMap::new();
+        for key in &self.config.env_passthrough {
+            if let Ok(val) = std::env::var(key) {
+                extra_env.insert(key.clone(), val);
+            }
+        }
+
+        let spawn_cfg = PtySpawnConfig {
+            session_id: session_id.clone(),
+            channel_recipient: "opencode_cli".to_string(),
+            sulur_scope: "workspace".to_string(),
+            workspace_path: work_dir,
+            worktree_branch: None,
+            program: runtime_id.to_string(),
+            args: cli_args,
+            extra_env,
+            rows: 24,
+            cols: 120,
+            approval_timeout_secs: self.config.timeout_secs,
+            profile,
+        };
+
+        let handle = match PtySessionHandle::spawn(spawn_cfg) {
+            Ok(handle) => handle,
+            Err(err) => {
+                registry.update_phase(&session_id, HarnessSessionPhase::Terminated { exit_code: None });
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!("Failed to spawn {runtime_id} via harness PTY: {err}")),
+                });
+            }
+        };
+
+        registry.register_session(handle.state_snapshot(), Some(handle.control_sender()));
+        let mut events = handle.subscribe_events();
+        let mut collected = String::new();
+        let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
+
+        let exit_code = tokio::time::timeout(timeout, async {
+            loop {
+                match events.recv().await {
+                    Ok(PtyEvent::OutputChunk { stripped_text, .. }) => {
+                        if collected.len() < self.config.max_output_bytes {
+                            collected.push_str(&stripped_text);
+                        }
+                    }
+                    Ok(PtyEvent::PhaseChanged { to, .. }) => {
+                        registry.update_phase(&session_id, to);
+                    }
+                    Ok(PtyEvent::SessionReported { agent_session_id, .. }) => {
+                        registry.update_agent_session_id(&session_id, agent_session_id);
+                    }
+                    Ok(PtyEvent::Exited { exit_code, tail_excerpt, .. }) => {
+                        if collected.is_empty() && !tail_excerpt.is_empty() {
+                            collected = tail_excerpt;
+                        }
+                        registry.update_phase(
+                            &session_id,
+                            HarnessSessionPhase::Terminated { exit_code },
+                        );
+                        break Ok(exit_code);
+                    }
+                    Ok(PtyEvent::ApprovalRequested { .. }) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break Ok(None),
+                }
+            }
+        })
+        .await;
+
+        match exit_code {
+            Ok(Ok(code)) => {
+                if collected.len() > self.config.max_output_bytes {
+                    let mut b = self.config.max_output_bytes.min(collected.len());
+                    while b > 0 && !collected.is_char_boundary(b) {
+                        b -= 1;
+                    }
+                    collected.truncate(b);
+                    collected.push_str("\n... [output truncated]");
+                }
+                Ok(ToolResult {
+                    success: code == Some(0),
+                    output: collected.into(),
+                    error: if code == Some(0) {
+                        None
+                    } else {
+                        Some(format!("{runtime_id} exited with code {code:?}"))
+                    },
+                })
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                handle.shutdown();
+                registry.update_phase(&session_id, HarnessSessionPhase::Terminated { exit_code: None });
+                Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!(
+                        "{runtime_id} harness PTY timed out after {}s",
+                        self.config.timeout_secs
+                    )),
+                })
+            }
         }
     }
 }
@@ -148,6 +348,13 @@ impl Tool for OpenCodeCliTool {
         } else {
             self.security.workspace_dir.clone()
         };
+
+        #[cfg(feature = "herdr-sulur-harness")]
+        if let Some(registry) = &self.harness_registry {
+            return self
+                .execute_via_harness_pty(registry, &args, prompt, work_dir)
+                .await;
+        }
 
         // Build CLI command
         let mut cmd = CodingCliCommand::new("opencode", work_dir.clone(), self.config.timeout_secs);

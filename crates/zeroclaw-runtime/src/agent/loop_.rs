@@ -4367,10 +4367,12 @@ async fn process_message_inner(
             } else {
                 config.harness.sulur.default_scope.as_str()
             };
+            let sid = session_id.unwrap_or("default");
+            let _ = harness.on_session_start(scope, sid).await;
             if let Ok(Some(pre)) = harness
                 .on_before_turn_with_workspace(
                     scope,
-                    session_id.unwrap_or("default"),
+                    sid,
                     &agent_workspace,
                     &effective_message,
                 )

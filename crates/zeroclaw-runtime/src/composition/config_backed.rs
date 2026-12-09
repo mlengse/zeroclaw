@@ -189,9 +189,10 @@ pub(crate) fn shared_harness_lifecycle(
 
 /// Opens the agent's memory with the agent provider's credential, which
 /// embedding resolution inherits when `[memory]` names none of its own.
-/// When `[harness.sulur].enabled` is true and the sidecar is reachable,
-/// returns [`zeroclaw_harness::SulurWireMemory`] backed by the shared harness lifecycle,
-/// falling back gracefully to `zeroclaw_memory::create_memory_for_agent` if offline.
+/// When `[harness.sulur].enabled` is true, always returns
+/// [`zeroclaw_harness::SulurWireMemory`] backed by the shared harness lifecycle
+/// (spilling writes to `.spool.jsonl` if the sidecar is offline rather than
+/// falling back to `zeroclaw_memory::create_memory_for_agent`).
 pub struct ConfigMemory;
 
 #[async_trait]
@@ -210,33 +211,26 @@ impl MemorySource for ConfigMemory {
                 sulur_cfg.default_scope.clone()
             };
             let harness = shared_harness_lifecycle(sulur_cfg);
-            match zeroclaw_harness::HarnessLifecycleHooks::on_session_start(
+            if let Err(err) = zeroclaw_harness::HarnessLifecycleHooks::on_session_start(
                 harness.as_ref(),
                 &scope,
                 "session",
             )
             .await
             {
-                Ok(()) => {
-                    if let Some(manager) = harness.manager() {
-                        return Ok(Arc::new(zeroclaw_harness::SulurWireMemory::new(
-                            Arc::clone(manager.bridge()),
-                            scope,
-                        )));
-                    }
-                }
-                Err(err) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(
-                            "harness.lifecycle.session_start",
-                            ::zeroclaw_log::Action::Fail,
-                        )
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({ "err": err.to_string() })),
-                        "herdr-sulur sidecar unavailable; falling back to local memory backend"
-                    );
-                }
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(
+                        "harness.lifecycle.session_start",
+                        ::zeroclaw_log::Action::Fail,
+                    )
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({ "err": err.to_string() })),
+                    "herdr-sulur sidecar unavailable during session_start; continuing with SulurWireMemory spool fallback"
+                );
+            }
+            if let Some(wire_mem) = harness.wire_memory(scope) {
+                return Ok(Arc::new(wire_mem));
             }
         }
         zeroclaw_memory::create_memory_for_agent(request.config, request.agent_alias, api_key).await

@@ -23,7 +23,9 @@ use thiserror::Error;
 use zeroclaw_config::harness::SulurHarnessConfig;
 
 pub use discord_commands::SessionRegistry;
-pub use lifecycle_hooks::{SulurLifecycleManager, SulurWireMemory};
+pub use lifecycle_hooks::{
+    InjectedMemoryContext, SessionIdleTracker, SulurLifecycleManager, SulurWireMemory,
+};
 pub use pty_runner::PtySessionHandle;
 pub use sulur_bridge::SulurBridge;
 
@@ -177,6 +179,20 @@ impl HarnessLifecycle {
     #[must_use]
     pub fn manager(&self) -> Option<&Arc<SulurLifecycleManager>> {
         self.manager.as_ref()
+    }
+
+    /// Borrow the underlying [`SulurBridge`] when enabled.
+    #[must_use]
+    pub fn bridge(&self) -> Option<&Arc<SulurBridge>> {
+        self.manager.as_ref().map(|mgr| mgr.bridge())
+    }
+
+    /// Construct a [`SulurWireMemory`] bound to the shared [`SulurBridge`] when enabled.
+    #[must_use]
+    pub fn wire_memory(&self, scope: impl Into<String>) -> Option<SulurWireMemory> {
+        self.manager
+            .as_ref()
+            .map(|mgr| SulurWireMemory::new(Arc::clone(mgr.bridge()), scope))
     }
 }
 

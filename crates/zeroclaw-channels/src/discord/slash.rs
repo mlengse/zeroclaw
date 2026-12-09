@@ -313,6 +313,47 @@ pub(crate) fn slash_command_registration_body(
     serde_json::Value::Array(commands)
 }
 
+/// Convert `zeroclaw-harness` slash descriptors (`/agent`, `/session`, `/handoff`) into
+/// [`DiscordSlashCommandSpec`] entries for `DiscordSlashCommandResolver`.
+#[cfg(feature = "herdr-sulur-harness")]
+pub fn harness_discord_slash_specs() -> Vec<DiscordSlashCommandSpec> {
+    zeroclaw_harness::discord_commands::harness_slash_skill_descriptors()
+        .into_iter()
+        .map(|desc| {
+            let options = desc
+                .options
+                .into_iter()
+                .map(|opt| OptionSpec {
+                    name: discord_command_slug(&opt.name),
+                    description: opt.description.chars().take(100).collect(),
+                    description_localizations: std::collections::BTreeMap::new(),
+                    kind: OptKind::from_manifest(&opt.kind).unwrap_or(OptKind::String),
+                    required: opt.required,
+                    choices: opt
+                        .choices
+                        .into_iter()
+                        .map(|c| Choice {
+                            name: c.clone(),
+                            value: c,
+                        })
+                        .collect(),
+                    min: None,
+                    max: None,
+                    min_length: None,
+                    max_length: None,
+                })
+                .collect();
+            DiscordSlashCommandSpec {
+                skill_name: desc.name.clone(),
+                slug: discord_command_slug(&desc.name),
+                description: desc.description.chars().take(100).collect(),
+                description_localizations: std::collections::BTreeMap::new(),
+                options,
+            }
+        })
+        .collect()
+}
+
 pub(crate) const SKILL_COMMAND_OPTION_DESCRIPTION: &str = "What to send to the skill";
 
 mod builtin_localizations {

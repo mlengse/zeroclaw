@@ -149,6 +149,12 @@ pub struct DiscordChannel {
     /// Resolves skill-derived commands to register alongside `/ask`.
     /// `None` (or an empty resolution) = `/ask` only.
     slash_command_resolver: Option<DiscordSlashCommandResolver>,
+    /// Thread-isolated Herdr-Sulur PTY session registry (`herdr-sulur-harness`).
+    #[cfg(feature = "herdr-sulur-harness")]
+    harness_registry: zeroclaw_harness::SessionRegistry,
+    /// Optional shared Sulur lifecycle manager for `/handoff` and turn recording.
+    #[cfg(feature = "herdr-sulur-harness")]
+    harness_lifecycle: Option<Arc<zeroclaw_harness::SulurLifecycleManager>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -199,7 +205,173 @@ impl DiscordChannel {
             pending_interactions: Arc::new(Mutex::new(HashMap::new())),
             pending_components: Arc::new(Mutex::new(pending::PendingComponents::default())),
             slash_command_resolver: None,
+            #[cfg(feature = "herdr-sulur-harness")]
+            harness_registry: zeroclaw_harness::SessionRegistry::new(),
+            #[cfg(feature = "herdr-sulur-harness")]
+            harness_lifecycle: None,
         }
+    }
+
+    /// Attach a shared [`zeroclaw_harness::SessionRegistry`] for `/agent`, `/session`, and `/handoff`.
+    #[cfg(feature = "herdr-sulur-harness")]
+    pub fn with_harness_registry(mut self, registry: zeroclaw_harness::SessionRegistry) -> Self {
+        self.harness_registry = registry;
+        self
+    }
+
+    /// Attach a shared [`zeroclaw_harness::SulurLifecycleManager`] for `/handoff` and bridge recording.
+    #[cfg(feature = "herdr-sulur-harness")]
+    pub fn with_harness_lifecycle(
+        mut self,
+        sulur: Arc<zeroclaw_harness::SulurLifecycleManager>,
+    ) -> Self {
+        self.harness_lifecycle = Some(sulur);
+        self
+    }
+
+    /// Borrow the channel's [`zeroclaw_harness::SessionRegistry`].
+    #[cfg(feature = "herdr-sulur-harness")]
+    pub fn harness_registry(&self) -> &zeroclaw_harness::SessionRegistry {
+        &self.harness_registry
+    }
+
+    /// Spawn `run_discord_event_bridge` for an active [`zeroclaw_harness::PtySessionHandle`].
+    #[cfg(feature = "herdr-sulur-harness")]
+    pub fn spawn_harness_event_bridge(
+        self: &Arc<Self>,
+        handle: &zeroclaw_harness::PtySessionHandle,
+        channel_recipient: String,
+        scope: String,
+    ) -> tokio::task::JoinHandle<()> {
+        let ch: Arc<dyn Channel> = Arc::clone(self) as Arc<dyn Channel>;
+        let ctrl = handle.control_sender();
+        let events = handle.subscribe_events();
+        let reg = Some(self.harness_registry.clone());
+        let sulur = self.harness_lifecycle.clone();
+        zeroclaw_spawn::spawn!(async move {
+            zeroclaw_harness::discord_commands::run_discord_event_bridge(
+                ch,
+                channel_recipient,
+                scope,
+                ctrl,
+                events,
+                reg,
+                sulur,
+            )
+            .await;
+        })
+    }
+
+    /// Parse and execute `/agent`, `/session`, or `/handoff` (and `!`-prefixed aliases).
+    #[cfg(feature = "herdr-sulur-harness")]
+    pub async fn dispatch_harness_command(
+        &self,
+        recipient: &str,
+        input: &str,
+        registry: &zeroclaw_harness::SessionRegistry,
+        sulur: Option<&zeroclaw_harness::SulurLifecycleManager>,
+    ) -> anyhow::Result<Option<String>> {
+        use zeroclaw_harness::discord_commands::{
+            AgentSwitchOutcome, HarnessCommand, SessionSubcommand, create_git_worktree,
+            parse_harness_command, remove_git_worktree,
+        };
+        use zeroclaw_harness::pty_runner::HarnessSessionPhase;
+
+        let Some(cmd) = parse_harness_command(input)? else {
+            return Ok(None);
+        };
+        let reply = match cmd {
+            HarnessCommand::Agent {
+                runtime,
+                mid_turn_policy,
+            } => {
+                if registry.active_session_for(recipient).is_some() {
+                    match registry
+                        .switch_agent_runtime(recipient, runtime.clone(), mid_turn_policy)
+                        .await?
+                    {
+                        AgentSwitchOutcome::SwitchedNow {
+                            session_id,
+                            runtime,
+                        } => format!("Switched session `{session_id}` to `{runtime:?}`."),
+                        AgentSwitchOutcome::QueuedForNextTurn {
+                            session_id,
+                            runtime,
+                        } => format!(
+                            "Queued runtime switch to `{runtime:?}` for session `{session_id}`."
+                        ),
+                        AgentSwitchOutcome::ConfirmationRequired { prompt_message, .. } => {
+                            prompt_message
+                        }
+                    }
+                } else {
+                    format!("Selected harness runtime `{runtime:?}` for `{recipient}`.")
+                }
+            }
+            HarnessCommand::Session(sub) => match sub {
+                SessionSubcommand::Worktree { branch } => {
+                    let repo_root = self
+                        .workspace_dir
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let safe_branch = branch.replace('/', "-");
+                    let worktree_dir = repo_root.join(".worktrees").join(safe_branch);
+                    let wt = create_git_worktree(&repo_root, &worktree_dir, &branch).await?;
+                    format!("Created git worktree `{}` on branch `{branch}`.", wt.display())
+                }
+                SessionSubcommand::Stop { session_id } => {
+                    let target = session_id
+                        .as_deref()
+                        .and_then(|id| {
+                            registry
+                                .list_sessions()
+                                .into_iter()
+                                .find(|s| s.session_id == id)
+                        })
+                        .or_else(|| registry.active_session_for(recipient));
+                    if let Some(sess) = target {
+                        if sess.worktree_branch.is_some() {
+                            let repo_root = self
+                                .workspace_dir
+                                .clone()
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            let _ = remove_git_worktree(&repo_root, &sess.workspace_path).await;
+                        }
+                        registry.update_phase(&sess.session_id, HarnessSessionPhase::CompletedIdle);
+                        format!("Stopped session `{}`.", sess.session_id)
+                    } else {
+                        "No active harness session to stop.".to_string()
+                    }
+                }
+                SessionSubcommand::Switch { target } => {
+                    registry.switch_recipient_session(recipient, &target)?;
+                    format!("Switched `{recipient}` to session `{target}`.")
+                }
+                SessionSubcommand::List => {
+                    let list = registry.list_sessions();
+                    if list.is_empty() {
+                        "No active harness sessions.".to_string()
+                    } else {
+                        list.iter()
+                            .map(|s| format!("`{}` ({:?})", s.session_id, s.phase))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                }
+                SessionSubcommand::Create { path_or_name } => format!(
+                    "Ready to launch session `{}` in `{recipient}`.",
+                    path_or_name.as_deref().unwrap_or("default")
+                ),
+            },
+            HarnessCommand::Handoff(sub) => {
+                if let Some(mgr) = sulur {
+                    registry.handle_handoff_command(recipient, sub, mgr).await?
+                } else {
+                    "Sulur lifecycle manager is not configured for `/handoff`.".to_string()
+                }
+            }
+        };
+        Ok(Some(reply))
     }
 
     /// Provide the resolver for skill-derived slash commands. Only consulted
@@ -2315,7 +2487,7 @@ impl Channel for DiscordChannel {
                                     let slash_command_scope = self.slash_command_scope;
                                     let guild_ids = self.guild_ids.clone();
                                     zeroclaw_spawn::spawn!(async move {
-                                        let specs = match resolver {
+                                        let mut specs = match resolver {
                                             Some(resolve) => {
                                                 match tokio::task::spawn_blocking(move || resolve()).await {
                                                     Ok(specs) => specs,
@@ -2327,6 +2499,12 @@ impl Channel for DiscordChannel {
                                             }
                                             None => Vec::new(),
                                         };
+                                        #[cfg(feature = "herdr-sulur-harness")]
+                                        for hspec in slash::harness_discord_slash_specs() {
+                                            if !specs.iter().any(|s| s.slug == hspec.slug) {
+                                                specs.push(hspec);
+                                            }
+                                        }
                                         let body = slash_command_registration_body(&specs);
                                         // Resolve the registration target: `guild` with no guild_ids
                                         // can't register anywhere, so fall back to global.
@@ -3378,6 +3556,22 @@ impl Channel for DiscordChannel {
                             crate::util::PendingApprovalResolution::NotFound
                         )
                     {
+                        continue;
+                    }
+
+                    #[cfg(feature = "herdr-sulur-harness")]
+                    if let Ok(Some(reply_text)) = self
+                        .dispatch_harness_command(
+                            &channel_id,
+                            &final_content,
+                            &self.harness_registry,
+                            self.harness_lifecycle.as_deref(),
+                        )
+                        .await
+                    {
+                        let _ = self
+                            .send(&SendMessage::new(reply_text, channel_id.clone()))
+                            .await;
                         continue;
                     }
 
@@ -8915,5 +9109,77 @@ mod tests {
             .unwrap();
         assert!(resp.status().is_success());
         // wiremock verifies expect(1) on drop.
+    }
+
+    #[test]
+    fn herdr_harness_discord_routing_wired_in_production_mod() {
+        let src = include_str!("mod.rs");
+        let prod = &src[..src.find("mod tests {").expect("test module present")];
+        for required_symbol in [
+            "herdr-sulur-harness",
+            "parse_harness_command",
+            "create_git_worktree",
+            "remove_git_worktree",
+            "handle_handoff_command",
+            "run_discord_event_bridge",
+        ] {
+            assert!(
+                prod.contains(required_symbol),
+                "discord/mod.rs production code must wire `{required_symbol}` for US1 T018"
+            );
+        }
+    }
+
+    #[cfg(feature = "herdr-sulur-harness")]
+    #[tokio::test]
+    async fn herdr_harness_slash_and_prefix_commands_route_to_registry_worktree_and_bridge() {
+        use zeroclaw_harness::discord_commands::{
+            HarnessCommand, HandoffSubcommand, SessionRegistry, SessionSubcommand,
+            parse_harness_command,
+        };
+        use zeroclaw_harness::pty_runner::SelectedAgentRuntime;
+
+        assert!(matches!(
+            parse_harness_command("/agent opencode").expect("parse /agent opencode"),
+            Some(HarnessCommand::Agent {
+                runtime: SelectedAgentRuntime::DeclarativeCli(ref id),
+                ..
+            }) if id == "opencode"
+        ));
+        assert!(matches!(
+            parse_harness_command("!agent agy").expect("parse !agent agy"),
+            Some(HarnessCommand::Agent {
+                runtime: SelectedAgentRuntime::DeclarativeCli(ref id),
+                ..
+            }) if id == "agy"
+        ));
+        assert!(matches!(
+            parse_harness_command("/session worktree feat/t014").expect("parse worktree"),
+            Some(HarnessCommand::Session(SessionSubcommand::Worktree { ref branch }))
+                if branch == "feat/t014"
+        ));
+        assert!(matches!(
+            parse_harness_command("/session stop").expect("parse stop"),
+            Some(HarnessCommand::Session(SessionSubcommand::Stop { .. }))
+        ));
+        assert!(matches!(
+            parse_harness_command("/handoff create milestone-1").expect("parse handoff"),
+            Some(HarnessCommand::Handoff(HandoffSubcommand::Create { .. }))
+        ));
+
+        let ch = DiscordChannel::new(
+            "token".into(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(Vec::new),
+            false,
+            false,
+        );
+        let registry = SessionRegistry::new();
+        let outcome = ch
+            .dispatch_harness_command("chan-1:thread-1", "/agent opencode", &registry, None)
+            .await
+            .expect("dispatch_harness_command");
+        assert!(outcome.is_some());
     }
 }
