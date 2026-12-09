@@ -335,7 +335,10 @@ impl DiscordChannel {
                     let safe_branch = branch.replace('/', "-");
                     let worktree_dir = repo_root.join(".worktrees").join(safe_branch);
                     let wt = create_git_worktree(&repo_root, &worktree_dir, &branch).await?;
-                    format!("Created git worktree `{}` on branch `{branch}`.", wt.display())
+                    format!(
+                        "Created git worktree `{}` on branch `{branch}`.",
+                        wt.display()
+                    )
                 }
                 SessionSubcommand::Stop { session_id } => {
                     let target = session_id
@@ -9227,7 +9230,7 @@ mod tests {
     #[tokio::test]
     async fn herdr_harness_slash_and_prefix_commands_route_to_registry_worktree_and_bridge() {
         use zeroclaw_harness::discord_commands::{
-            HarnessCommand, HandoffSubcommand, SessionRegistry, SessionSubcommand,
+            HandoffSubcommand, HarnessCommand, SessionRegistry, SessionSubcommand,
             parse_harness_command,
         };
         use zeroclaw_harness::pty_runner::SelectedAgentRuntime;

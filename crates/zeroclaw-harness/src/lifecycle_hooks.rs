@@ -580,7 +580,9 @@ impl SulurLifecycleManager {
     ) -> HarnessResult<()> {
         self.touch_activity();
         if let Some(raw_id) = agent_session_id {
-            let _ = self.session_tracker.set_agent_session_id(session_id, raw_id);
+            let _ = self
+                .session_tracker
+                .set_agent_session_id(session_id, raw_id);
         }
         let persisted_agent_session_id = self.session_tracker.agent_session_id(session_id);
 
@@ -751,12 +753,15 @@ impl HarnessLifecycleHooks for SulurLifecycleManager {
 
     async fn on_idle(&self) -> HarnessResult<()> {
         let now_ms = now_epoch_ms();
-        let durations = self.session_tracker.idle_durations_ms(now_ms).unwrap_or_else(|| {
-            let last_ms = self
-                .last_activity_ms
-                .load(std::sync::atomic::Ordering::Relaxed);
-            vec![Some(now_ms.saturating_sub(last_ms))]
-        });
+        let durations = self
+            .session_tracker
+            .idle_durations_ms(now_ms)
+            .unwrap_or_else(|| {
+                let last_ms = self
+                    .last_activity_ms
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                vec![Some(now_ms.saturating_sub(last_ms))]
+            });
         let _triggered = self.maybe_trigger_dream(&durations).await?;
         Ok(())
     }
@@ -800,7 +805,10 @@ mod tests {
         let mgr = SulurLifecycleManager::new(Arc::clone(&bridge));
 
         // Invalid control-char ID must be rejected.
-        assert!(!mgr.session_tracker().set_agent_session_id("sess-1", "bad\nid"));
+        assert!(
+            !mgr.session_tracker()
+                .set_agent_session_id("sess-1", "bad\nid")
+        );
         assert_eq!(mgr.session_tracker().agent_session_id("sess-1"), None);
 
         // Valid ID passed to record_turn_with_session_metadata must be tracked and spooled.

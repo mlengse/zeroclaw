@@ -736,28 +736,22 @@ impl PtySessionHandle {
                 } => {
                     ::zeroclaw_log::record!(
                         INFO,
-                        ::zeroclaw_log::Event::new(
-                            module_path!(),
-                            ::zeroclaw_log::Action::Skip,
-                        )
-                        .with_attrs(::serde_json::json!({
-                            "session_id": config.session_id,
-                            "pending_sources": pending_sources.len(),
-                        })),
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip,)
+                            .with_attrs(::serde_json::json!({
+                                "session_id": config.session_id,
+                                "pending_sources": pending_sources.len(),
+                            })),
                         "opencode V1 migration deferred; falling back to Tier-2 Regex detection"
                     );
                 }
                 crate::opencode_plugin::BootstrapOutcome::FallbackRegex { reason } => {
                     ::zeroclaw_log::record!(
                         WARN,
-                        ::zeroclaw_log::Event::new(
-                            module_path!(),
-                            ::zeroclaw_log::Action::Skip,
-                        )
-                        .with_attrs(::serde_json::json!({
-                            "session_id": config.session_id,
-                            "reason": reason,
-                        })),
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip,)
+                            .with_attrs(::serde_json::json!({
+                                "session_id": config.session_id,
+                                "reason": reason,
+                            })),
                         "opencode plugin bootstrap skipped/failed; falling back to Tier-2 Regex detection"
                     );
                 }

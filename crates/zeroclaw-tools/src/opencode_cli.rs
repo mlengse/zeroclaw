@@ -157,11 +157,16 @@ impl OpenCodeCliTool {
         let handle = match PtySessionHandle::spawn(spawn_cfg) {
             Ok(handle) => handle,
             Err(err) => {
-                registry.update_phase(&session_id, HarnessSessionPhase::Terminated { exit_code: None });
+                registry.update_phase(
+                    &session_id,
+                    HarnessSessionPhase::Terminated { exit_code: None },
+                );
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(format!("Failed to spawn {runtime_id} via harness PTY: {err}")),
+                    error: Some(format!(
+                        "Failed to spawn {runtime_id} via harness PTY: {err}"
+                    )),
                 });
             }
         };
@@ -182,10 +187,16 @@ impl OpenCodeCliTool {
                     Ok(PtyEvent::PhaseChanged { to, .. }) => {
                         registry.update_phase(&session_id, to);
                     }
-                    Ok(PtyEvent::SessionReported { agent_session_id, .. }) => {
+                    Ok(PtyEvent::SessionReported {
+                        agent_session_id, ..
+                    }) => {
                         registry.update_agent_session_id(&session_id, agent_session_id);
                     }
-                    Ok(PtyEvent::Exited { exit_code, tail_excerpt, .. }) => {
+                    Ok(PtyEvent::Exited {
+                        exit_code,
+                        tail_excerpt,
+                        ..
+                    }) => {
                         if collected.is_empty() && !tail_excerpt.is_empty() {
                             collected = tail_excerpt;
                         }
@@ -226,7 +237,10 @@ impl OpenCodeCliTool {
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 handle.shutdown();
-                registry.update_phase(&session_id, HarnessSessionPhase::Terminated { exit_code: None });
+                registry.update_phase(
+                    &session_id,
+                    HarnessSessionPhase::Terminated { exit_code: None },
+                );
                 Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
@@ -564,7 +578,9 @@ mod tests {
                 &self,
                 _cmd: CodingCliCommand,
             ) -> Result<std::process::Output, CodingCliExecutionError> {
-                panic!("legacy DirectCodingCliExecutor must NOT be called when herdr-sulur-harness is active");
+                panic!(
+                    "legacy DirectCodingCliExecutor must NOT be called when herdr-sulur-harness is active"
+                );
             }
         }
 

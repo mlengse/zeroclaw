@@ -846,10 +846,7 @@ impl LiveStreamState {
             self.last_edit_at
                 .map_or_else(tokio::time::Instant::now, |last| last + self.debounce)
         };
-        Some(
-            self.backoff_until
-                .map_or(base, |backoff| base.max(backoff)),
-        )
+        Some(self.backoff_until.map_or(base, |backoff| base.max(backoff)))
     }
 
     /// Flush the current rolling tail to Discord via `send_draft` (first edit) or `update_draft`.
@@ -864,7 +861,11 @@ impl LiveStreamState {
         }
         let payload = self.rendered_payload();
         if let Some(ref msg_id) = self.progress_message_id {
-            if channel.update_draft(recipient, msg_id, &payload).await.is_ok() {
+            if channel
+                .update_draft(recipient, msg_id, &payload)
+                .await
+                .is_ok()
+            {
                 self.last_edit_at = Some(tokio::time::Instant::now());
                 self.last_rendered_hash = hash;
                 self.dirty = false;
@@ -881,12 +882,7 @@ impl LiveStreamState {
     }
 
     /// Finalize the rolling progress message on turn completion (`CompletedIdle` / `Exited`).
-    pub async fn finalize(
-        &mut self,
-        channel: &Arc<dyn Channel>,
-        recipient: &str,
-        summary: &str,
-    ) {
+    pub async fn finalize(&mut self, channel: &Arc<dyn Channel>, recipient: &str, summary: &str) {
         if let Some(msg_id) = self.progress_message_id.take() {
             let final_text = if summary.is_empty() {
                 self.rendered_payload()
@@ -938,9 +934,7 @@ pub async fn run_discord_event_bridge(
     let mut stream = LiveStreamState::default();
 
     loop {
-        let flush_sleep = stream
-            .next_flush_deadline()
-            .map(tokio::time::sleep_until);
+        let flush_sleep = stream.next_flush_deadline().map(tokio::time::sleep_until);
 
         let recv_result = match flush_sleep {
             Some(sleep) => {

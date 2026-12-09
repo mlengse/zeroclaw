@@ -1300,21 +1300,18 @@ async fn abnormal_exit_emits_one_click_restart_button_and_resumes_in_original_wo
     assert!(
         prompts.iter().any(|(_, p)| {
             p.reference == "harness:restart:crash-resume-1"
-                && p.choices
-                    .iter()
-                    .any(|c| c.id == "harness:restart:crash-resume-1" && c.label.contains("Restart"))
+                && p.choices.iter().any(|c| {
+                    c.id == "harness:restart:crash-resume-1" && c.label.contains("Restart")
+                })
         }),
         "expected One-Click Restart gate prompt with custom_id harness:restart:crash-resume-1, got {prompts:#?}"
     );
 
     // 2. Resume opencode with captured agent_session_id in exact original worktree + Sulur context.
-    let oc_outcome = restart_session_with_resume(
-        &session_registry,
-        "crash-resume-1",
-        Some(mgr.as_ref()),
-    )
-    .await
-    .expect("resume opencode");
+    let oc_outcome =
+        restart_session_with_resume(&session_registry, "crash-resume-1", Some(mgr.as_ref()))
+            .await
+            .expect("resume opencode");
     assert!(!oc_outcome.fallback_to_fresh);
     assert_eq!(oc_outcome.worktree_path, worktree);
     assert_eq!(
@@ -1333,13 +1330,10 @@ async fn abnormal_exit_emits_one_click_restart_button_and_resumes_in_original_wo
     agy_sess.agent_session_id = Some("conv_agy_42".to_string());
     session_registry.register_session(agy_sess, None);
 
-    let agy_outcome = restart_session_with_resume(
-        &session_registry,
-        "crash-resume-agy",
-        Some(mgr.as_ref()),
-    )
-    .await
-    .expect("resume agy");
+    let agy_outcome =
+        restart_session_with_resume(&session_registry, "crash-resume-agy", Some(mgr.as_ref()))
+            .await
+            .expect("resume agy");
     assert!(!agy_outcome.fallback_to_fresh);
     assert_eq!(
         agy_outcome.resume_plan.expect("agy plan").argv,
@@ -1356,13 +1350,10 @@ async fn abnormal_exit_emits_one_click_restart_button_and_resumes_in_original_wo
     );
     session_registry.register_session(fresh_sess, None);
 
-    let fresh_outcome = restart_session_with_resume(
-        &session_registry,
-        "crash-resume-none",
-        Some(mgr.as_ref()),
-    )
-    .await
-    .expect("fresh fallback");
+    let fresh_outcome =
+        restart_session_with_resume(&session_registry, "crash-resume-none", Some(mgr.as_ref()))
+            .await
+            .expect("fresh fallback");
     assert!(fresh_outcome.fallback_to_fresh);
     assert!(fresh_outcome.resume_plan.is_none());
     assert!(!fresh_outcome.user_notice.is_empty());

@@ -107,17 +107,13 @@ impl PluginBootstrapTarget {
             .opencode_config_dir
             .clone()
             .or_else(|| env::var_os("OPENCODE_CONFIG_DIR").map(PathBuf::from))
-            .or_else(|| {
-                env::var_os("XDG_CONFIG_HOME").map(|p| PathBuf::from(p).join("opencode"))
-            })
+            .or_else(|| env::var_os("XDG_CONFIG_HOME").map(|p| PathBuf::from(p).join("opencode")))
             .unwrap_or_else(|| home.join(".config").join("opencode"));
 
         let state_dir = config
             .opencode_state_dir
             .clone()
-            .or_else(|| {
-                env::var_os("XDG_STATE_HOME").map(|p| PathBuf::from(p).join("opencode"))
-            })
+            .or_else(|| env::var_os("XDG_STATE_HOME").map(|p| PathBuf::from(p).join("opencode")))
             .unwrap_or_else(|| home.join(".local").join("state").join("opencode"));
 
         Self {
@@ -436,7 +432,9 @@ pub fn bootstrap_opencode_plugins(
     }
 }
 
-fn try_bootstrap_opencode_plugins(target: &PluginBootstrapTarget) -> Result<BootstrapOutcome, String> {
+fn try_bootstrap_opencode_plugins(
+    target: &PluginBootstrapTarget,
+) -> Result<BootstrapOutcome, String> {
     let tui_jsonc_path = target.config_dir.join("tui.jsonc");
     let cli_json_path = target.config_dir.join("cli.json");
 
@@ -565,8 +563,8 @@ fn hard_link_count(path: &Path, _meta: &fs::Metadata) -> Result<u64, String> {
         ) -> i32;
     }
 
-    let file = fs::File::open(path)
-        .map_err(|e| format!("open failed for {}: {e}", path.display()))?;
+    let file =
+        fs::File::open(path).map_err(|e| format!("open failed for {}: {e}", path.display()))?;
     let mut info = ByHandleFileInformation::default();
     // SAFETY: `file.as_raw_handle()` is a valid open handle and `info` is stack-allocated.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
@@ -596,8 +594,8 @@ fn ensure_jsonc_plugin_registered(
         return Ok(true);
     }
 
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
     let cleaned = strip_jsonc_comments_and_trailing_commas(&raw);
     let parsed: Value = serde_json::from_str(&cleaned)
         .map_err(|e| format!("invalid JSONC in {}: {e}", path.display()))?;
@@ -722,9 +720,18 @@ fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
     out
 }
 
-fn insert_plugin_into_jsonc(raw: &str, array_key: &str, plugin_spec: &str) -> Result<String, String> {
+fn insert_plugin_into_jsonc(
+    raw: &str,
+    array_key: &str,
+    plugin_spec: &str,
+) -> Result<String, String> {
     if let Some((open_bracket, close_bracket)) = find_top_level_array_bounds(raw, array_key) {
-        return Ok(insert_into_array_span(raw, open_bracket, close_bracket, plugin_spec));
+        return Ok(insert_into_array_span(
+            raw,
+            open_bracket,
+            close_bracket,
+            plugin_spec,
+        ));
     }
 
     let close_brace = find_root_closing_brace(raw)
@@ -736,17 +743,23 @@ fn insert_plugin_into_jsonc(raw: &str, array_key: &str, plugin_spec: &str) -> Re
     if let Some(pos) = last_sig {
         if raw.as_bytes()[pos] == b'{' {
             out.push_str(&raw[..insert_at]);
-            out.push_str(&format!("  \"{array_key}\": [\n    \"{plugin_spec}\"\n  ]\n"));
+            out.push_str(&format!(
+                "  \"{array_key}\": [\n    \"{plugin_spec}\"\n  ]\n"
+            ));
             out.push_str(&raw[insert_at..]);
         } else if raw.as_bytes()[pos] == b',' {
             out.push_str(&raw[..insert_at]);
-            out.push_str(&format!("  \"{array_key}\": [\n    \"{plugin_spec}\"\n  ],\n"));
+            out.push_str(&format!(
+                "  \"{array_key}\": [\n    \"{plugin_spec}\"\n  ],\n"
+            ));
             out.push_str(&raw[insert_at..]);
         } else {
             out.push_str(&raw[..=pos]);
             out.push(',');
             out.push_str(&raw[pos + 1..insert_at]);
-            out.push_str(&format!("  \"{array_key}\": [\n    \"{plugin_spec}\"\n  ]\n"));
+            out.push_str(&format!(
+                "  \"{array_key}\": [\n    \"{plugin_spec}\"\n  ]\n"
+            ));
             out.push_str(&raw[insert_at..]);
         }
         return Ok(out);
@@ -1027,7 +1040,11 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("plugin");
-    let tmp_name = format!(".{file_name}.{}.{}.tmp", std::process::id(), uuid::Uuid::now_v7());
+    let tmp_name = format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    );
     let tmp_path = parent.join(tmp_name);
 
     let write_res = (|| -> std::io::Result<()> {
@@ -1044,7 +1061,10 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("atomic write failed for {}: {err}", target.display()));
+        return Err(format!(
+            "atomic write failed for {}: {err}",
+            target.display()
+        ));
     }
     Ok(())
 }

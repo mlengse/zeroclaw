@@ -54,9 +54,7 @@ impl Default for HerdrHarnessConfig {
 }
 
 /// Sidecar discovery and bootstrap behavior for `sulur-server`.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ConfigEnum,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ConfigEnum)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SidecarMode {

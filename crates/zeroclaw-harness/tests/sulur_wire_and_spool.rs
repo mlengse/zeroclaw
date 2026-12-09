@@ -724,7 +724,13 @@ async fn t005_recall_serializes_all_nine_recall_channel_flags() {
 
     let bridge = SulurBridge::new(cfg);
     bridge
-        .recall("verify all 9 channel flags", Some("ws:memory:zeroclaw"), 5, true, false)
+        .recall(
+            "verify all 9 channel flags",
+            Some("ws:memory:zeroclaw"),
+            5,
+            true,
+            false,
+        )
         .await
         .expect("recall wire op succeeds");
 
@@ -741,9 +747,15 @@ async fn t005_recall_serializes_all_nine_recall_channel_flags() {
         .expect("params.channels object serialized");
 
     assert_eq!(channels.get("lexical").and_then(Value::as_bool), Some(true));
-    assert_eq!(channels.get("semantic").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        channels.get("semantic").and_then(Value::as_bool),
+        Some(false)
+    );
     assert_eq!(channels.get("entity").and_then(Value::as_bool), Some(true));
-    assert_eq!(channels.get("temporal").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        channels.get("temporal").and_then(Value::as_bool),
+        Some(false)
+    );
     assert_eq!(
         channels.get("graph_proximity").and_then(Value::as_bool),
         Some(false)
@@ -800,12 +812,16 @@ async fn t005_on_idle_tracks_per_session_quiescence_before_dream_and_wiki_sync()
 
     // Wait past idle_debounce_secs (1s): sess-active is still mid-turn, so on_idle MUST suppress dream_control.
     tokio::time::sleep(Duration::from_millis(1_150)).await;
-    mgr.on_idle().await.expect("on_idle succeeds while suppressed");
+    mgr.on_idle()
+        .await
+        .expect("on_idle succeeds while suppressed");
 
     {
         let reqs = recorded.lock().await;
         assert!(
-            !reqs.iter().any(|r| r.op.as_deref() == Some("dream_control")),
+            !reqs
+                .iter()
+                .any(|r| r.op.as_deref() == Some("dream_control")),
             "dream_control must NOT fire while sess-active is still mid-turn"
         );
     }
@@ -815,11 +831,14 @@ async fn t005_on_idle_tracks_per_session_quiescence_before_dream_and_wiki_sync()
         .await
         .expect("sess-active after turn succeeds");
     tokio::time::sleep(Duration::from_millis(1_150)).await;
-    mgr.on_idle().await.expect("on_idle succeeds when all quiescent");
+    mgr.on_idle()
+        .await
+        .expect("on_idle succeeds when all quiescent");
 
     let reqs = recorded.lock().await;
     assert!(
-        reqs.iter().any(|r| r.op.as_deref() == Some("dream_control")),
+        reqs.iter()
+            .any(|r| r.op.as_deref() == Some("dream_control")),
         "dream_control must fire once all sessions are idle"
     );
     assert!(

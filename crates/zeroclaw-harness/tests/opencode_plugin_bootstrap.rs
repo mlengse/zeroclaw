@@ -208,13 +208,11 @@ fn hard_link_guard_rejects_multi_linked_target_and_leaves_no_temp_files() {
     let leftover_tmp = fs::read_dir(&config_dir)
         .expect("read config_dir")
         .filter_map(Result::ok)
-        .any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .contains(".tmp")
-        });
-    assert!(!leftover_tmp, "no .tmp files may remain after write/guard failure");
+        .any(|entry| entry.file_name().to_string_lossy().contains(".tmp"));
+    assert!(
+        !leftover_tmp,
+        "no .tmp files may remain after write/guard failure"
+    );
 }
 
 #[test]
@@ -300,8 +298,8 @@ async fn agy_herdr_bin_shim_dispatches_pane_report_agent_session_over_ipc_socket
     assert!(shim_path.exists());
 
     let cancel = CancellationToken::new();
-    let mut listener = HerdrIpcListener::bind("pane-agy-42", cancel.child_token())
-        .expect("bind HerdrIpcListener");
+    let mut listener =
+        HerdrIpcListener::bind("pane-agy-42", cancel.child_token()).expect("bind HerdrIpcListener");
     let endpoint = listener.endpoint_path().to_string();
 
     dispatch_herdr_shim_args(
