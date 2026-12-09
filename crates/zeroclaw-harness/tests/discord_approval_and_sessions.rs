@@ -75,13 +75,15 @@ enum ScriptedApproval {
     DelayThenTimeout(Duration),
 }
 
+type DraftUpdateRecord = (String, String, String, Instant);
+
 struct MockDiscordChannel {
     alias: String,
     sent_messages: Arc<Mutex<Vec<SendMessage>>>,
     approval_requests: Arc<Mutex<Vec<(String, ChannelApprovalRequest)>>>,
     scripted_approvals: Arc<Mutex<VecDeque<ScriptedApproval>>>,
     draft_sends: Arc<Mutex<Vec<SendMessage>>>,
-    draft_updates: Arc<Mutex<Vec<(String, String, String, Instant)>>>,
+    draft_updates: Arc<Mutex<Vec<DraftUpdateRecord>>>,
     draft_finalizes: Arc<Mutex<Vec<(String, String, String)>>>,
     gate_prompts: Arc<Mutex<Vec<(String, ChannelGatePrompt)>>>,
 }
@@ -112,7 +114,7 @@ impl MockDiscordChannel {
         self.draft_sends.lock().clone()
     }
 
-    fn draft_updates(&self) -> Vec<(String, String, String, Instant)> {
+    fn draft_updates(&self) -> Vec<DraftUpdateRecord> {
         self.draft_updates.lock().clone()
     }
 

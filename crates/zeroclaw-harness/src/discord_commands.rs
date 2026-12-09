@@ -969,18 +969,16 @@ pub async fn run_discord_event_bridge(
                     reg.update_phase(&session_id, to);
                 }
                 match to {
-                    HarnessSessionPhase::AwaitingApproval => {
-                        if stream.dirty {
-                            stream.flush_to_channel(&channel, &channel_recipient).await;
-                        }
+                    HarnessSessionPhase::AwaitingApproval if stream.dirty => {
+                        stream.flush_to_channel(&channel, &channel_recipient).await;
                     }
-                    HarnessSessionPhase::CompletedIdle => {
-                        if stream.progress_message_id.is_some() || stream.dirty {
-                            let summary = stream.rendered_payload();
-                            stream
-                                .finalize(&channel, &channel_recipient, &summary)
-                                .await;
-                        }
+                    HarnessSessionPhase::CompletedIdle
+                        if stream.progress_message_id.is_some() || stream.dirty =>
+                    {
+                        let summary = stream.rendered_payload();
+                        stream
+                            .finalize(&channel, &channel_recipient, &summary)
+                            .await;
                     }
                     _ => {}
                 }
