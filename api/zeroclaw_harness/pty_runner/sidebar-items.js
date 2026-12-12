@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DetectionSourceKind","HarnessSessionPhase","PtyControlCommand","PtyEvent","SelectedAgentRuntime"],"fn":["normalize_pty_stdin"],"struct":["ApprovalPromptPayload","HarnessStateMachine","PendingIdleConfirmation","PtySessionHandle","PtySessionState","PtySpawnConfig"]};

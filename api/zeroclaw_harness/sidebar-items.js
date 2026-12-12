@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["HarnessError"],"mod":["detector","discord_commands","lifecycle_hooks","opencode_plugin","pty_runner","sulur_bridge"],"struct":["HarnessLifecycle"],"trait":["HarnessLifecycleHooks"],"type":["HarnessResult"]};

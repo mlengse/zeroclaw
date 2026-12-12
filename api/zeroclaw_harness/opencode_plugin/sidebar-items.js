@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BootstrapOutcome"],"fn":["bootstrap_opencode_plugins","dispatch_herdr_shim_args","ensure_agy_herdr_shim","ensure_opencode_plugin_bootstrap"],"struct":["PluginBootstrapTarget","SessionResumePlan"]};
