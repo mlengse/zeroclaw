@@ -242,7 +242,9 @@ fn archive_session_files(workspace_dir: &Path, archive_after_days: u32) -> Resul
             continue;
         };
 
-        if !is_legacy_session_artifact(filename) {
+        // The JSONL session backend keeps live transcripts here and never reads
+        // the archive.
+        if filename.ends_with(".jsonl") || !is_legacy_session_artifact(filename) {
             continue;
         }
 
@@ -393,7 +395,8 @@ fn prune_category_rows(
         "updated_at"
     };
     let sql = format!(
-        "DELETE FROM memories WHERE category = ?1 AND {timestamp_col} < ?2 AND pinned = 0",
+        "DELETE FROM memories
+         WHERE category = ?1 AND julianday({timestamp_col}) < julianday(?2) AND pinned = 0",
     );
     let affected = conn.execute(&sql, params![category, cutoff])?;
 
@@ -443,8 +446,10 @@ fn prune_audit_entries(workspace_dir: &Path, retention_days: u32) -> Result<()> 
     check_sqlite_storage(&db_path)?;
     let cutoff = (Local::now() - Duration::days(i64::from(retention_days))).to_rfc3339();
 
+    // Timestamps carry the local offset at write time; compare instants,
+    // not RFC 3339 text, so offset changes do not reorder rows.
     let affected = conn.execute(
-        "DELETE FROM memory_audit WHERE timestamp < ?1",
+        "DELETE FROM memory_audit WHERE julianday(timestamp) < julianday(?1)",
         params![cutoff],
     )?;
 
@@ -486,7 +491,8 @@ fn date_prefix(filename: &str) -> Option<NaiveDate> {
         }
         i
     };
-    NaiveDate::parse_from_str(&filename[..boundary], "%Y-%m-%d").ok()
+    let (date, _) = filename.split_at_checked(boundary)?;
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
 fn is_older_than(path: &Path, cutoff: SystemTime) -> bool {
@@ -542,7 +548,6 @@ mod tests {
     use super::*;
     use crate::sqlite::SqliteMemory;
     use crate::traits::{Memory, MemoryCategory, StoreOptions};
-    use filetime::{FileTime, set_file_mtime};
     use tempfile::TempDir;
 
     fn default_cfg() -> MemoryConfig {
@@ -550,11 +555,14 @@ mod tests {
     }
 
     fn set_old_mtime(path: &Path, days_old: i64) {
-        let old = FileTime::from_system_time(
-            (SystemTime::now() - StdDuration::from_secs(days_old as u64 * 24 * 60 * 60))
-                .max(SystemTime::UNIX_EPOCH),
-        );
-        set_file_mtime(path, old).unwrap();
+        let old = (SystemTime::now() - StdDuration::from_secs(days_old as u64 * 24 * 60 * 60))
+            .max(SystemTime::UNIX_EPOCH);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
     }
 
     #[test]
@@ -642,28 +650,49 @@ mod tests {
     }
 
     #[test]
-    fn archives_old_legacy_jsonl_session_files() {
+    fn keeps_idle_jsonl_sessions_loadable() {
+        use zeroclaw_api::model_provider::ChatMessage;
+
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+        let sessions = zeroclaw_infra::make_session_backend(workspace, "jsonl").unwrap();
+        // Past the archive window, and past the purge window as well.
+        for (key, days_idle) in [("idle", 10), ("long_idle", 40)] {
+            sessions.append(key, &ChatMessage::user("hello")).unwrap();
+            let file = workspace.join("sessions").join(format!("{key}.jsonl"));
+            set_old_mtime(&file, days_idle);
+        }
+
+        run_if_due(&default_cfg(), workspace).unwrap();
+
+        for key in ["idle", "long_idle"] {
+            assert_eq!(
+                sessions.load(key).len(),
+                1,
+                "session {key} should keep its history"
+            );
+        }
+    }
+
+    #[test]
+    fn archives_old_migrated_jsonl_session_files() {
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path();
         let sessions_dir = workspace.join("sessions");
         fs::create_dir_all(&sessions_dir).unwrap();
 
-        let legacy_file = sessions_dir.join("legacy_session.jsonl");
-        fs::write(&legacy_file, "legacy session").unwrap();
-        set_old_mtime(&legacy_file, 10);
+        let migrated = sessions_dir.join("old_session.jsonl.migrated");
+        fs::write(&migrated, "migrated session").unwrap();
+        set_old_mtime(&migrated, 10);
 
         run_if_due(&default_cfg(), workspace).unwrap();
 
-        assert!(
-            !legacy_file.exists(),
-            "old legacy JSONL session file should be archived"
-        );
+        assert!(!migrated.exists());
         assert!(
             sessions_dir
                 .join("archive")
-                .join("legacy_session.jsonl")
-                .exists(),
-            "archived legacy JSONL session file should exist"
+                .join("old_session.jsonl.migrated")
+                .exists()
         );
     }
 
@@ -1046,6 +1075,44 @@ mod tests {
         let conn = Connection::open(db_path).unwrap();
         conn.query_row("SELECT COUNT(*) FROM memory_audit", [], |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn audit_pruning_compares_instants_across_utc_offsets() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+        let db_path = seed_audit_db(workspace);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM memory_audit", []).unwrap();
+        let cutoff = chrono::Utc::now() - Duration::days(30);
+        let minus_two = chrono::FixedOffset::west_opt(2 * 3600).unwrap();
+        let plus_two = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let recent = (cutoff + Duration::hours(1))
+            .with_timezone(&minus_two)
+            .to_rfc3339();
+        let expired = (cutoff - Duration::hours(1))
+            .with_timezone(&plus_two)
+            .to_rfc3339();
+        for (op, ts) in [("recent", &recent), ("expired", &expired)] {
+            conn.execute(
+                "INSERT INTO memory_audit (operation, timestamp) VALUES (?1, ?2)",
+                params![op, ts],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        prune_audit_entries(workspace, 30).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        let left: Vec<String> = conn
+            .prepare("SELECT operation FROM memory_audit ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, vec!["recent".to_string()]);
     }
 
     #[test]

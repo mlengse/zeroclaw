@@ -286,11 +286,58 @@ fn empty_unversioned_channel_table_produces_no_default_alias() {
     );
 }
 
-/// The V2 lens reads only `channels`, so a V2 file that also holds
-/// `channels_config` keeps both roots through the chain, and the schema
-/// cannot read the two together. The file migration refuses it, naming both,
-/// instead of writing a config that does not load, and leaves the file as it
-/// was.
+#[test]
+fn v2_channels_config_migrates_in_place() {
+    let raw = r#"
+schema_version = 2
+
+[channels_config.telegram]
+enabled = true
+bot_token = "keep-telegram"
+
+[channels_config.feishu]
+enabled = true
+app_id = "keep-feishu-app"
+app_secret = "keep-feishu-secret"
+
+[channels_config.discord_history]
+enabled = true
+bot_token = "keep-discord-history"
+"#;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, raw).expect("write V2 config");
+    migrate_file_in_place(&path)
+        .expect("in-place migration succeeds")
+        .expect("the V2 file was migrated");
+
+    let migrated = std::fs::read_to_string(&path).expect("read migrated config");
+    let cfg = migrate_to_current(&migrated).expect("migrated config loads strictly");
+    let table: toml::Table = toml::from_str(&migrated).expect("migrated TOML parses");
+    assert_eq!(
+        table["schema_version"].as_integer(),
+        Some(i64::from(CURRENT_SCHEMA_VERSION))
+    );
+    assert!(table.contains_key("channels"));
+    assert!(!table.contains_key("channels_config"));
+
+    let telegram = &cfg.channels.telegram["default"];
+    assert!(telegram.enabled);
+    assert_eq!(telegram.bot_token, "keep-telegram");
+
+    let feishu = &cfg.channels.lark["feishu"];
+    assert!(feishu.use_feishu);
+    assert_eq!(feishu.app_id, "keep-feishu-app");
+    assert_eq!(feishu.app_secret, "keep-feishu-secret");
+
+    let discord = &cfg.channels.discord["default"];
+    assert!(discord.archive);
+    assert_eq!(discord.bot_token, "keep-discord-history");
+}
+
+/// When a V2 file holds both channel roots, the chain leaves both spellings
+/// for the conflict check. The file migration refuses it, names both roots,
+/// and leaves the file as it was.
 #[test]
 fn v2_config_with_both_channel_roots_is_refused() {
     let raw = "schema_version = 2\n\n\
@@ -786,6 +833,35 @@ schedule = { kind = "cron", expr = "0 7 * * *" }
         !raw_job.contains_key("id"),
         "V2 CronJobDecl.id must be dropped during V2→V3 cron restructure"
     );
+}
+
+#[test]
+fn t11_cron_feishu_delivery_points_at_migrated_feishu_alias() {
+    // V2 `[channels.feishu]` becomes `[channels.lark.feishu]`; a cron job that
+    // delivered to `feishu` must target that alias, not `feishu.default`
+    // (which resolves to `[channels.lark.default]`).
+    let raw = r#"
+schema_version = 2
+
+[channels.feishu]
+enabled = true
+app_id = "cli_feishu"
+app_secret = "secret"
+
+[[cron.jobs]]
+name = "Daily Report"
+job_type = "agent"
+prompt = "Post the daily report"
+schedule = { kind = "cron", expr = "0 9 * * *" }
+delivery = { mode = "announce", channel = "feishu", to = "oc_team" }
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 cron + feishu migrates");
+    assert!(cfg.channels.lark.contains_key("feishu"));
+    let delivery = cfg.cron["daily_report"]
+        .delivery
+        .as_ref()
+        .expect("delivery kept");
+    assert_eq!(delivery.channel.as_deref(), Some("feishu.feishu"));
 }
 
 #[test]
@@ -1473,6 +1549,92 @@ default_model = "local-model"
 }
 
 #[test]
+fn agent_inline_brain_provider_synonym_lands_in_canonical_family() {
+    // V2 accepted `grok` for xAI; the V3 typed slots only know `xai`. The
+    // synthesized brain entry must be filed there, or the agent's
+    // model/api_key are silently dropped and its `model_provider` dangles.
+    let raw = r#"
+schema_version = 2
+
+[agents.coder]
+provider = "grok"
+model = "grok-3"
+api_key = "xai-agent-key"
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 agent brain migrates");
+    let agent = cfg.agents.get("coder").expect("agents.coder present");
+    assert_eq!(agent.model_provider, "xai.agent_coder");
+    let entry = cfg
+        .providers
+        .models
+        .find("xai", "agent_coder")
+        .expect("providers.models.xai.agent_coder synthesized");
+    assert_eq!(entry.model.as_deref(), Some("grok-3"));
+}
+
+#[test]
+fn agent_inline_brain_variant_keeps_endpoint_and_auth_mode() {
+    // `qwen-code` is a variant spelling: it folds into `qwen` and carries
+    // `endpoint = "code"` plus OAuth auth. Dropping those extras would leave
+    // the agent pointed at the default region with API-key auth.
+    let raw = r#"
+schema_version = 2
+
+[agents.coder]
+provider = "qwen-code"
+model = "qwen3-coder-plus"
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 agent brain migrates");
+    let agent = cfg.agents.get("coder").expect("agents.coder present");
+    assert_eq!(agent.model_provider, "qwen.agent_coder");
+    let entry = cfg
+        .providers
+        .models
+        .qwen
+        .get("agent_coder")
+        .expect("providers.models.qwen.agent_coder synthesized");
+    assert_eq!(entry.base.model.as_deref(), Some("qwen3-coder-plus"));
+    assert!(
+        matches!(entry.endpoint, zeroclaw_config::schema::QwenEndpoint::Code),
+        "qwen-code must keep endpoint = code, got {:?}",
+        entry.endpoint
+    );
+    assert_eq!(
+        entry.auth_mode,
+        Some(zeroclaw_config::schema::AuthMode::OAuth),
+        "qwen-code must keep OAuth auth"
+    );
+}
+
+#[test]
+fn agent_inline_brain_variant_keeps_uri() {
+    // `stepfun-intl` folds into `stepfun`; the variant is expressed as a
+    // `uri` extra, which must survive onto the synthesized entry.
+    let raw = r#"
+schema_version = 2
+
+[agents.helper]
+provider = "stepfun-intl"
+model = "step-2-16k"
+api_key = "sk-step-agent"
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 agent brain migrates");
+    let agent = cfg.agents.get("helper").expect("agents.helper present");
+    assert_eq!(agent.model_provider, "stepfun.agent_helper");
+    let entry = cfg
+        .providers
+        .models
+        .find("stepfun", "agent_helper")
+        .expect("providers.models.stepfun.agent_helper synthesized");
+    assert_eq!(entry.model.as_deref(), Some("step-2-16k"));
+    assert_eq!(
+        entry.uri.as_deref(),
+        Some("https://api.stepfun.com/intl/v1"),
+        "stepfun-intl must keep its variant uri"
+    );
+}
+
+#[test]
 fn agent_inline_brain_colon_url_provider_splits_into_uri() {
     // Per-agent colon-URL: synthesize_agent_brains used the raw string as
     // the V3 outer provider key. Same dot-bearing-key bug — must split.
@@ -1497,8 +1659,8 @@ api_key = "sk-zai-agent"
         .split_once('.')
         .expect("model_provider must split cleanly on the type/alias dot");
     assert_eq!(
-        type_key, "anthropic-custom",
-        "type segment must be the dot-free prefix, not the colon-URL form"
+        type_key, "anthropic",
+        "type segment must be the canonical family of the dot-free prefix, not the colon-URL form"
     );
     assert_eq!(alias_key, "agent_researcher");
     assert!(
@@ -1506,8 +1668,8 @@ api_key = "sk-zai-agent"
         "the URL must not bleed into the alias segment, got alias `{alias_key}`"
     );
 
-    let synthesized = lookup_dotted(&v3, "providers.models.anthropic-custom.agent_researcher")
-        .expect("providers.models.anthropic-custom.agent_researcher synthesized");
+    let synthesized = lookup_dotted(&v3, "providers.models.anthropic.agent_researcher")
+        .expect("providers.models.anthropic.agent_researcher synthesized");
     assert_eq!(
         synthesized.get("uri").and_then(toml::Value::as_str),
         Some("https://api.z.ai/api/anthropic"),
@@ -2743,6 +2905,39 @@ X-Tenant = "tenant-42"
         server.get("name").and_then(toml::Value::as_str),
         Some("primary"),
     );
+}
+
+#[test]
+fn encryption_covers_roster_password_hash() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = SecretStore::new(tmp.path(), true);
+    let hash = "$scrypt$ln=15,r=8,p=3$BwcHBwcHBwcHBwcHBwcHBw$\
+                CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
+
+    let raw_toml = format!(
+        r#"
+schema_version = 3
+
+[users.zeroclaw_user]
+password_hash = "{hash}"
+permission_profiles = ["reader"]
+"#
+    );
+
+    let mut value: toml::Value = toml::from_str(&raw_toml).expect("toml parses");
+    encrypt_secret_strings(&mut value, &store).expect("encrypt walker succeeds");
+
+    let stored = value
+        .get("users")
+        .and_then(|v| v.get("zeroclaw_user"))
+        .and_then(|v| v.get("password_hash"))
+        .and_then(toml::Value::as_str)
+        .expect("users.zeroclaw_user.password_hash");
+    assert!(
+        stored.starts_with("enc2:"),
+        "the roster password hash must be encrypted at rest; got: {stored}"
+    );
+    assert_eq!(store.decrypt(stored).expect("decrypt hash"), hash);
 }
 
 #[test]

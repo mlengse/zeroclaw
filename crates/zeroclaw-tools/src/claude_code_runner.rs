@@ -165,7 +165,7 @@ impl Tool for ClaudeCodeRunnerTool {
         }
 
         // Generate a unique session ID
-        let session_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+        let session_id: String = uuid::Uuid::new_v4().to_string().chars().take(8).collect();
         let session_name = self.session_name(&session_id);
 
         // Build the hook URL for Claude Code to POST events to
@@ -612,14 +612,15 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable(path: &Path, contents: String) {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::write(path, contents).expect("write executable fixture");
-        let mut permissions = std::fs::metadata(path)
-            .expect("executable fixture metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("make fixture executable");
+        // Write from a child process so this test process never holds the
+        // executable open for writing before a sibling thread can fork.
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(contents)
+            .arg(path)
+            .status()
+            .expect("write executable fixture");
+        assert!(written.success(), "writing executable fixture failed");
     }
 
     #[cfg(unix)]

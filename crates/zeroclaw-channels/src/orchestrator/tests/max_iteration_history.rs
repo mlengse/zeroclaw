@@ -96,9 +96,14 @@ impl ModelProvider for StrictNativeToolProvider {
     async fn chat(
         &self,
         request: zeroclaw_providers::ChatRequest<'_>,
-        _model: &str,
-        _temperature: Option<f64>,
+        model: &str,
+        temperature: Option<f64>,
     ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+        if let Some(verdict) =
+            answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+        {
+            return verdict;
+        }
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.requests
             .lock()
@@ -287,7 +292,9 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
 
 #[test]
 fn preamble_strip_and_summary_drop_target_the_current_turn_row() {
-    let composed = "[turn-context] time=10:00 message_id=7\n\n[ts] real question";
+    let composed = "[ts] real question\n\n[turn-context] time=10:00 message_id=7";
+    let with_memory_suffix =
+        format!("{composed}\n\n[Memory context]\n- k: recalled fact\n[/Memory context]");
     let summary_prompt = format!(
         "Agent exceeded maximum tool iterations (2){}",
         zeroclaw_runtime::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
@@ -295,7 +302,7 @@ fn preamble_strip_and_summary_drop_target_the_current_turn_row() {
     let retained = vec![
         ChatMessage::user("[ts0] older turn"),
         ChatMessage::assistant("older answer"),
-        ChatMessage::user(composed),
+        ChatMessage::user(&with_memory_suffix),
         ChatMessage::assistant(
             r#"{"content":null,"tool_calls":[{"id":"c","name":"t","arguments":"{}"}]}"#,
         ),
@@ -304,7 +311,7 @@ fn preamble_strip_and_summary_drop_target_the_current_turn_row() {
     ];
 
     // A user-role row after the current turn is not overwritten; the row
-    // that carries the preamble is the one restored.
+    // that carries the volatile context and recalled memory is restored.
     let cleaned = strip_volatile_preamble_before_persist(
         &retained,
         Some("[ts] real question"),
@@ -322,7 +329,7 @@ fn preamble_strip_and_summary_drop_target_the_current_turn_row() {
         .map(|m| (m.role.as_str(), m.content.as_str()))
         .collect();
     assert_eq!(roles_and_text.len(), 7, "{roles_and_text:?}");
-    assert_eq!(roles_and_text[3], ("user", composed));
+    assert_eq!(roles_and_text[3], ("user", with_memory_suffix.as_str()));
     assert_eq!(roles_and_text[6], ("assistant", "summary"));
     assert!(
         history.iter().all(|m| {

@@ -6,6 +6,8 @@
 # affects the plugin backends or the feature-gated runtime coverage they
 # carry (the live-config plugin regression compiles zeroclaw-runtime with
 # plugins-wasm-cranelift, so runtime-only changes must run the job too).
+# zeroclaw-skills is listed because plugin skill loading and the cache-only
+# suggestion tests moved there from zeroclaw-runtime.
 # zeroclaw-config is listed for the same reason: it is the canonical home of
 # the operator-facing plugin config surface that zeroclaw-plugins compiles
 # against, so a change there can break this job while nothing under
@@ -40,7 +42,9 @@ run=false
 while IFS= read -r path; do
     case "$path" in
         crates/zeroclaw-plugins/*|\
+        crates/zeroclaw-kernel/*|\
         crates/zeroclaw-runtime/*|\
+        crates/zeroclaw-skills/*|\
         crates/zeroclaw-config/*|\
         tests/channel_websocket_e2e.rs|\
         tests/plugin_channel_runtime_e2e.rs|\
@@ -58,6 +62,7 @@ while IFS= read -r path; do
         Cargo.toml|Cargo.lock|\
         .github/workflows/ci.yml|\
         scripts/ci/plugin_backend_change_filter*.sh|\
+        scripts/ci/ensure_ci_base*.sh|\
         scripts/ci/plugin_artifact_smoke*.sh|\
         scripts/ci/plugin_smoke_provider*.py|\
         scripts/ci/build_plugin_smoke_packages.sh)

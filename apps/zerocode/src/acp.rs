@@ -17,9 +17,24 @@ impl Acp {
         Self { inner }
     }
 
+    #[cfg(test)]
     pub(crate) fn new(rpc: Arc<RpcClient>) -> Self {
+        Self::new_with_max_tracked_sessions(
+            rpc,
+            crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE,
+        )
+    }
+
+    pub(crate) fn new_with_max_tracked_sessions(
+        rpc: Arc<RpcClient>,
+        max_tracked_sessions_per_pane: usize,
+    ) -> Self {
         Self {
-            inner: chat::Chat::new(rpc, chat::PaneKind::Acp),
+            inner: chat::Chat::new_with_max_tracked_sessions(
+                rpc,
+                chat::PaneKind::Acp,
+                max_tracked_sessions_per_pane,
+            ),
         }
     }
 
@@ -97,6 +112,10 @@ impl Acp {
 
     pub(crate) async fn focus_session(&mut self, session_id: &str) -> bool {
         self.inner.focus_session(session_id).await
+    }
+
+    pub(crate) fn finish_mouse_drag(&mut self) {
+        self.inner.finish_mouse_drag();
     }
 
     pub(crate) fn finish_transcript_drag_if_released(&mut self, mouse: &MouseEvent) {
