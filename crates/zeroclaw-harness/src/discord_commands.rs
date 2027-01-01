@@ -1004,6 +1004,8 @@ pub async fn run_discord_event_bridge(
                         arguments_summary: payload.matched_excerpt.clone(),
                         raw_arguments: None,
                         position: None,
+                        thread_ts: None,
+                        strict_session_prompt_approval: false,
                     };
                     let timeout = Duration::from_secs(payload.timeout_secs.max(1));
                     let decision = channel_task

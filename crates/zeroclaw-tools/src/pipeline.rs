@@ -66,6 +66,29 @@ pub struct StepResult {
     pub output: String,
 }
 
+/// The tool one step runs, with the check its session still owes it.
+struct StepTool {
+    tool: Arc<dyn Tool>,
+    /// Set for a memory tool rebuilt over the session's route. It skips the
+    /// captured tool's own policy check, so the route makes it.
+    check: Option<Arc<SessionMemoryRoute>>,
+}
+
+impl StepTool {
+    /// A parallel step waits for its turn after it is resolved, so the check
+    /// runs here, right before the tool.
+    async fn run(
+        &self,
+        args: serde_json::Value,
+        context: &ToolExecutionContext,
+    ) -> Result<ToolResult> {
+        if let Some(route) = &self.check {
+            route.require_installed()?;
+        }
+        self.tool.execute_with_context(args, context).await
+    }
+}
+
 /// The execute_pipeline tool that runs multi-step tool chains.
 pub struct PipelineTool {
     config: PipelineConfig,
@@ -126,18 +149,29 @@ impl PipelineTool {
             .map(|t| t.as_ref())
     }
 
-    /// The tool a step named `name` runs. A memory tool of a pinned session
-    /// runs over the session's routed memory; the one captured when the
-    /// pipeline was built still points at the plane it was built over.
-    fn step_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        let captured = self.tools.iter().find(|t| t.name() == name)?;
-        if let Some(routed) = self.session_memory.as_ref().and_then(|r| r.routed())
+    /// The tool a step runs. A memory tool of a pinned session runs over the
+    /// session's routed memory; the one captured when the pipeline was built
+    /// still points at the plane it was built over.
+    fn step_tool(&self, name: &str) -> std::result::Result<StepTool, PipelineError> {
+        let captured = self
+            .tools
+            .iter()
+            .find(|t| t.name() == name)
+            .ok_or_else(|| PipelineError::UnknownTool(name.to_string()))?;
+        if let Some(route) = &self.session_memory
+            && let Some(routed) = route.routed()
             && let Some(tool) =
                 crate::session_memory::memory_tool_over(name, &routed.memory, &routed.security)
         {
-            return Some(tool);
+            return Ok(StepTool {
+                tool,
+                check: Some(Arc::clone(route)),
+            });
         }
-        Some(Arc::clone(captured))
+        Ok(StepTool {
+            tool: Arc::clone(captured),
+            check: None,
+        })
     }
 
     fn policy_allows_exact_name(&self, name: &str) -> bool {
@@ -187,17 +221,18 @@ impl PipelineTool {
         let context = ToolExecutionContext::current().unwrap_or_default();
 
         for (i, step) in steps.iter().enumerate() {
-            let tool = self
-                .step_tool(&step.tool)
-                .ok_or_else(|| PipelineError::UnknownTool(step.tool.clone()))?;
+            let step_tool = self.step_tool(&step.tool)?;
 
             // Interpolate previous step results into args. The step is a
             // direct call, so it carries no approval whatever its args say.
             let mut interpolated_args = interpolate_args(&step.args, &results);
-            zeroclaw_api::tool::clear_runtime_approval(tool.name(), &mut interpolated_args);
+            zeroclaw_api::tool::clear_runtime_approval(
+                step_tool.tool.name(),
+                &mut interpolated_args,
+            );
 
-            let tool_result = tool
-                .execute_with_context(interpolated_args, &context)
+            let tool_result = step_tool
+                .run(interpolated_args, &context)
                 .await
                 .map_err(|e| PipelineError::StepFailed {
                     index: i,
@@ -237,18 +272,16 @@ impl PipelineTool {
         let context = ToolExecutionContext::current().unwrap_or_default();
 
         for (i, step) in steps.iter().enumerate() {
-            let tool_arc = self
-                .step_tool(&step.tool)
-                .ok_or_else(|| PipelineError::UnknownTool(step.tool.clone()))?;
+            let step_tool = self.step_tool(&step.tool)?;
 
             // Clone what we need for the spawned task.
             let tool_name = step.tool.clone();
             let mut args = step.args.clone();
-            zeroclaw_api::tool::clear_runtime_approval(tool_arc.name(), &mut args);
+            zeroclaw_api::tool::clear_runtime_approval(step_tool.tool.name(), &mut args);
 
             let context = context.clone();
             join_set.spawn(async move {
-                let result = tool_arc.execute_with_context(args, &context).await;
+                let result = step_tool.run(args, &context).await;
                 (i, tool_name, result)
             });
         }
@@ -440,20 +473,20 @@ fn interpolate_string(s: &str, prior_results: &[StepResult]) -> String {
         if c == '{'
             && let Some(&(_, '{')) = chars.peek()
         {
-            // Found `{{` — try to match `{{step[N].result}}`
-            let rest = &s[i..];
-            if let Some(end) = find_template_end(rest) {
-                let template = &rest[2..end]; // strip {{ and }}
-                if let Some(value) = resolve_template(template, prior_results) {
-                    // Strip any `{{` in the resolved value to prevent injection.
-                    result.push_str(&value.replace("{{", ""));
-                    // Skip past the closing `}}`
-                    let skip_to = i + end + 2;
-                    while chars.peek().is_some_and(|&(idx, _)| idx < skip_to) {
-                        chars.next();
-                    }
-                    continue;
+            // Found `{{` — try to match `{{step[N].result}}`. `i` comes from
+            // `char_indices`, so the split always succeeds.
+            if let Some((_, rest)) = s.split_at_checked(i)
+                && let Some(template) = template_body(rest)
+                && let Some(value) = resolve_template(template, prior_results)
+            {
+                // Strip any `{{` in the resolved value to prevent injection.
+                result.push_str(&value.replace("{{", ""));
+                // Skip past the closing `}}`
+                let skip_to = i + 2 + template.len() + 2;
+                while chars.peek().is_some_and(|&(idx, _)| idx < skip_to) {
+                    chars.next();
                 }
+                continue;
             }
         }
         result.push(c);
@@ -462,9 +495,10 @@ fn interpolate_string(s: &str, prior_results: &[StepResult]) -> String {
     result
 }
 
-/// Find the position of `}}` in a string starting with `{{`.
-fn find_template_end(s: &str) -> Option<usize> {
-    s[2..].find("}}").map(|pos| pos + 2)
+/// The text between a leading `{{` and the first `}}` after it.
+fn template_body(s: &str) -> Option<&str> {
+    let (body, _) = s.strip_prefix("{{")?.split_once("}}")?;
+    Some(body)
 }
 
 /// Resolve a template reference like `step[0].result`.
@@ -474,8 +508,7 @@ fn resolve_template(template: &str, prior_results: &[StepResult]) -> Option<Stri
         return None;
     }
 
-    let bracket_end = template.find(']')?;
-    let index_str = &template[5..bracket_end];
+    let (index_str, _) = template.strip_prefix("step[")?.split_once(']')?;
     let index: usize = index_str.parse().ok()?;
 
     prior_results

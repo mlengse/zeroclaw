@@ -1,11 +1,17 @@
 use crate::helpers::domain_guard;
+use crate::helpers::link_provenance;
 use async_trait::async_trait;
+use reqwest::header::HeaderValue;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
+use zeroclaw_api::link_provenance::LinkProvenance;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::policy::SecurityPolicy;
-use zeroclaw_config::schema::{FirecrawlConfig, ProxyConfig, ProxyScope};
+use zeroclaw_config::schema::{
+    FirecrawlConfig, ProxyConfig, ProxyScope, WebFetchConfig, WebFetchProvenanceMode,
+};
 
 /// Minimum body length to consider a standard fetch successful.
 /// Bodies shorter than this are treated as JS-only pages that need Firecrawl.
@@ -23,6 +29,20 @@ const WEB_FETCH_PROXY_PINNING_ERROR: &str = "web_fetch requires direct transport
      proxy.scope = \"services\" and omit tool.* from proxy.services, or disable the proxy; \
      proxy.scope = \"environment\" is incompatible with the pinned standard fetch";
 
+enum UserAgent {
+    Fixed(HeaderValue),
+    Live(LiveConfigHandle),
+}
+
+impl UserAgent {
+    fn resolve(&self) -> anyhow::Result<HeaderValue> {
+        match self {
+            Self::Fixed(header) => Ok(header.clone()),
+            Self::Live(live) => live.read().web_fetch.user_agent_header(),
+        }
+    }
+}
+
 pub struct WebFetchTool {
     security: Arc<SecurityPolicy>,
     allowed_domains: Vec<String>,
@@ -34,7 +54,10 @@ pub struct WebFetchTool {
     nat64_prefixes: Vec<domain_guard::Nat64Prefix>,
     max_response_size: usize,
     timeout_secs: u64,
+    user_agent: UserAgent,
     firecrawl: FirecrawlConfig,
+    provenance: WebFetchProvenanceMode,
+    known_hosts_file: Option<std::path::PathBuf>,
 }
 
 impl WebFetchTool {
@@ -68,8 +91,161 @@ impl WebFetchTool {
             )?,
             max_response_size,
             timeout_secs,
+            user_agent: UserAgent::Fixed(WebFetchConfig::default_user_agent()),
             firecrawl,
+            provenance: WebFetchProvenanceMode::Off,
+            known_hosts_file: None,
         })
+    }
+
+    /// Use the current operator setting whenever the registry has a live handle.
+    pub fn with_user_agent_config(
+        mut self,
+        config: &WebFetchConfig,
+        live: Option<LiveConfigHandle>,
+    ) -> anyhow::Result<Self> {
+        self.user_agent = match live {
+            Some(handle) => UserAgent::Live(handle),
+            None => UserAgent::Fixed(config.user_agent_header()?),
+        };
+        Ok(self)
+    }
+
+    /// Apply the provenance rule (`web_fetch.provenance`) with the operator's
+    /// known-hosts list.
+    #[must_use]
+    pub fn with_provenance(
+        mut self,
+        mode: WebFetchProvenanceMode,
+        known_hosts_file: Option<String>,
+    ) -> Self {
+        self.provenance = mode;
+        self.known_hosts_file = known_hosts_file
+            .filter(|path| !path.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        self
+    }
+
+    fn known_hosts(&self) -> Vec<String> {
+        let Some(path) = &self.known_hosts_file else {
+            return Vec::new();
+        };
+        match link_provenance::load_known_hosts(path) {
+            Ok(hosts) => hosts,
+            Err(e) => {
+                // Unreadable list: no host passes rule 3 until it is fixed.
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "path": path.display().to_string(),
+                            "error": e.to_string(),
+                        })),
+                    "web_fetch: known_hosts_file unreadable; treating it as empty"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// [`Self::provenance_refusal`] for an address that has not been looked up
+    /// yet. A DNS lookup already sends the host name out, so the rule has to
+    /// decide first. An address the static checks refuse gets no answer here:
+    /// `resolve_target` refuses it with its own error, before any lookup.
+    fn provenance_refusal_before_lookup(&self, raw_url: &str) -> Option<String> {
+        if self.provenance == WebFetchProvenanceMode::Off {
+            return None;
+        }
+        let mut host = None;
+        let url = validate_target_url_with_dns_check(
+            raw_url,
+            &self.allowed_domains,
+            &self.blocked_domains,
+            &self.allowed_private_hosts,
+            "web_fetch",
+            |validated, _| {
+                host = Some(validated.to_string());
+                Ok(())
+            },
+        )
+        .ok()?;
+        self.provenance_refusal(&canonical_url(&url, &host?).ok()?)
+    }
+
+    /// The refusal message when the provenance rule refuses `url` in
+    /// `enforce` mode; `None` when the fetch may go ahead.
+    fn provenance_refusal(&self, url: &str) -> Option<String> {
+        if self.provenance == WebFetchProvenanceMode::Off {
+            return None;
+        }
+        let Ok(target) = reqwest::Url::parse(url) else {
+            return (self.provenance == WebFetchProvenanceMode::Enforce).then(|| {
+                crate::i18n::get_required_tool_string("tool-web-fetch-error-provenance-url")
+            });
+        };
+        let host = target.host_str().unwrap_or_default().to_string();
+        let store = LinkProvenance::current();
+        let decision = link_provenance::check(&target, store.as_deref(), &self.known_hosts());
+        let enforce = self.provenance == WebFetchProvenanceMode::Enforce;
+        match decision {
+            Some(rule) => {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                        .with_attrs(::serde_json::json!({
+                            "host": host,
+                            "rule": rule.as_str(),
+                        })),
+                    "web_fetch: provenance allowed"
+                );
+                None
+            }
+            None => {
+                // The host only: the path and query are what may carry data.
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(if enforce {
+                            ::zeroclaw_log::EventOutcome::Failure
+                        } else {
+                            ::zeroclaw_log::EventOutcome::Unknown
+                        })
+                        .with_attrs(::serde_json::json!({
+                            "host": host,
+                            "mode": if enforce { "enforce" } else { "record" },
+                            "conversation_store": store.is_some(),
+                        })),
+                    if enforce {
+                        "web_fetch: provenance refused"
+                    } else {
+                        "web_fetch: provenance would refuse (record mode)"
+                    }
+                );
+                enforce.then(|| {
+                    crate::i18n::get_required_tool_string_with_args(
+                        "tool-web-fetch-error-provenance",
+                        &[("host", &host)],
+                    )
+                })
+            }
+        }
+    }
+
+    /// Record the links on a fetched page as seen, when provenance is on.
+    /// `page_url` is the address that served it, after any redirects.
+    fn record_page_links(&self, requested_url: &str, page_url: &str, result: &ToolResult) {
+        if self.provenance == WebFetchProvenanceMode::Off || !result.success {
+            return;
+        }
+        if let (Some(store), Ok(request), Ok(page)) = (
+            LinkProvenance::current(),
+            reqwest::Url::parse(requested_url),
+            reqwest::Url::parse(page_url),
+        ) {
+            link_provenance::record_fetched_page(&store, &request, &page, result.output.as_str());
+        }
     }
 
     #[cfg(test)]
@@ -109,10 +285,11 @@ impl WebFetchTool {
             return text.to_string();
         }
         if text.len() > self.max_response_size {
-            let mut truncated = text
-                .chars()
-                .take(self.max_response_size)
-                .collect::<String>();
+            // The limit is in bytes; cut at the last character boundary that
+            // fits instead of counting characters, which lets multi-byte text
+            // run past the limit (or come back whole with a truncation marker).
+            let end = text.floor_char_boundary(self.max_response_size);
+            let mut truncated = text.get(..end).unwrap_or_default().to_string();
             truncated.push_str(TRUNCATION_MARKER);
             truncated
         } else {
@@ -148,6 +325,7 @@ impl WebFetchTool {
         &self,
         target: &ResolvedWebFetchTarget,
         timeout: Duration,
+        user_agent: &HeaderValue,
     ) -> reqwest::Result<reqwest::Client> {
         // Negotiate the encodings `http_decode` can decode. reqwest's own
         // compression features are intentionally disabled (they'd unify across
@@ -162,7 +340,7 @@ impl WebFetchTool {
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("ZeroClaw/0.1 (web_fetch)")
+            .user_agent(user_agent.clone())
             .default_headers(default_headers);
         pin_resolved_host(builder, target).build()
     }
@@ -174,7 +352,10 @@ impl WebFetchTool {
     /// Every `Location` goes through `resolve_target`, the same check the
     /// first URL passed: scheme, allowed and blocked domains, private hosts,
     /// then a DNS lookup whose answers must be public and are pinned for that
-    /// hop. A hop that fails the check, a `Location` that is not a valid URL,
+    /// hop. A `Location` on another host first has to pass the provenance rule
+    /// too: otherwise an open redirect on a known host would forward an
+    /// address the model wrote to a host nobody named. A hop that fails a
+    /// check, a `Location` that is not a valid URL,
     /// or a chain longer than the cap ends the fetch with `redirect_refused`
     /// set, which `should_fallback_to_firecrawl` reads so a refused redirect is
     /// never retried through Firecrawl: that would hand the URL to a third
@@ -183,8 +364,9 @@ impl WebFetchTool {
         &self,
         first: ResolvedWebFetchTarget,
         timeout_secs: u64,
+        user_agent: HeaderValue,
     ) -> RedirectedFetch {
-        self.fetch_following_redirects_with(first, timeout_secs, |url| async move {
+        self.fetch_following_redirects_with(first, timeout_secs, user_agent, |url| async move {
             self.resolve_target(&url).await
         })
         .await
@@ -200,6 +382,7 @@ impl WebFetchTool {
         &self,
         first: ResolvedWebFetchTarget,
         timeout_secs: u64,
+        user_agent: HeaderValue,
         resolve: R,
     ) -> RedirectedFetch
     where
@@ -218,7 +401,7 @@ impl WebFetchTool {
             if remaining.is_zero() {
                 return timed_out();
             }
-            let client = match self.build_pinned_client(&target, remaining) {
+            let client = match self.build_pinned_client(&target, remaining, &user_agent) {
                 Ok(client) => client,
                 Err(e) => {
                     return RedirectedFetch::failed(format!("Failed to build HTTP client: {e}"));
@@ -233,6 +416,7 @@ impl WebFetchTool {
             let Some(location) = location else {
                 return RedirectedFetch {
                     result: self.read_fetch_response(response).await,
+                    page_url: Some(target.url),
                     redirect_refused: false,
                 };
             };
@@ -243,16 +427,24 @@ impl WebFetchTool {
                 ));
             }
 
-            let next = match reqwest::Url::parse(&target.url)
-                .and_then(|current| current.join(&location))
+            let (next, leaves_host) = match reqwest::Url::parse(&target.url)
+                .and_then(|current| Ok((current.join(&location)?, current)))
             {
-                Ok(next) => next,
+                Ok((next, current)) => {
+                    let leaves_host = !link_provenance::same_host(&current, &next);
+                    (next, leaves_host)
+                }
                 Err(e) => {
                     return RedirectedFetch::refused(format!(
                         "Blocked redirect target: invalid Location: {e}"
                     ));
                 }
             };
+            if leaves_host
+                && let Some(refusal) = self.provenance_refusal_before_lookup(next.as_str())
+            {
+                return RedirectedFetch::refused(format!("Blocked redirect target: {refusal}"));
+            }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let checked = tokio::time::timeout(remaining, resolve(next.to_string())).await;
             target = match checked {
@@ -569,6 +761,22 @@ impl Tool for WebFetchTool {
             );
         }
 
+        // Provenance runs after the static checks and before the DNS lookup,
+        // so nothing about a refused address leaves the host.
+        if let Some(refusal) = self.provenance_refusal_before_lookup(url) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(refusal),
+            });
+        }
+
+        // Resolve once before DNS. A bad live update must not contact the site
+        // or trigger Firecrawl, and redirects must keep the same identity.
+        let user_agent = match self.user_agent.resolve() {
+            Ok(header) => header,
+            Err(error) => return Ok(ToolResult::err(error.to_string())),
+        };
         let target = match self.resolve_target(url).await {
             Ok(v) => v,
             Err(e) => {
@@ -596,8 +804,11 @@ impl Tool for WebFetchTool {
 
         let RedirectedFetch {
             result: mut standard_result,
+            page_url,
             redirect_refused,
-        } = self.fetch_following_redirects(target, timeout_secs).await;
+        } = self
+            .fetch_following_redirects(target, timeout_secs, user_agent)
+            .await;
         if let Some(variable) = ignored_environment_proxy
             && !standard_result.success
         {
@@ -620,6 +831,8 @@ impl Tool for WebFetchTool {
             );
             match Box::pin(self.fetch_via_firecrawl(&url)).await {
                 Ok(firecrawl_result) if firecrawl_result.success => {
+                    // Firecrawl does not say which address served the page.
+                    self.record_page_links(&url, &url, &firecrawl_result);
                     return Ok(firecrawl_result);
                 }
                 Ok(firecrawl_result) => {
@@ -646,6 +859,7 @@ impl Tool for WebFetchTool {
             }
         }
 
+        self.record_page_links(&url, page_url.as_deref().unwrap_or(&url), &standard_result);
         Ok(standard_result)
     }
 }
@@ -681,6 +895,8 @@ struct ResolvedWebFetchTarget {
 /// was refused. A refused redirect must never be retried through Firecrawl.
 struct RedirectedFetch {
     result: ToolResult,
+    /// The address of the hop that answered; `None` when none did.
+    page_url: Option<String>,
     redirect_refused: bool,
 }
 
@@ -692,6 +908,7 @@ impl RedirectedFetch {
                 output: ToolOutput::default(),
                 error: Some(error),
             },
+            page_url: None,
             redirect_refused: false,
         }
     }
@@ -757,17 +974,21 @@ fn resolve_target_url(
         },
     )?;
     let host = resolved_host.ok_or_else(|| anyhow::Error::msg("URL must include a valid host"))?;
-    let mut canonical_url = reqwest::Url::parse(&url)
-        .map_err(|e| anyhow::Error::msg(format!("Invalid URL format: {e}")))?;
-    canonical_url
-        .set_host(Some(&host))
-        .map_err(|_| anyhow::Error::msg("URL must include a valid host"))?;
-
     Ok(ResolvedWebFetchTarget {
-        url: canonical_url.to_string(),
+        url: canonical_url(&url, &host)?,
         host,
         resolved_addrs: resolved_addrs.unwrap_or_default(),
     })
+}
+
+/// `url` with the host the checks validated, which is the address fetched.
+fn canonical_url(url: &str, host: &str) -> anyhow::Result<String> {
+    let mut canonical = reqwest::Url::parse(url)
+        .map_err(|e| anyhow::Error::msg(format!("Invalid URL format: {e}")))?;
+    canonical
+        .set_host(Some(host))
+        .map_err(|_| anyhow::Error::msg("URL must include a valid host"))?;
+    Ok(canonical.to_string())
 }
 
 fn validate_target_url_with_dns_check(
@@ -1610,6 +1831,7 @@ mod tests {
         assert!(result.success, "error={:?}", result.error);
 
         let seen = server.received_requests().await.unwrap();
+        assert_eq!(seen[0].headers["user-agent"], "ZeroClaw/0.1 (web_fetch)");
         let negotiated: Vec<String> = seen
             .iter()
             .flat_map(|request| request.headers.get_all("accept-encoding"))
@@ -1956,6 +2178,19 @@ mod tests {
         assert!(truncated.contains("[Response truncated"));
     }
 
+    #[test]
+    fn truncate_counts_the_limit_in_bytes_for_multibyte_text() {
+        let tool = test_tool_with_limit(10);
+        // 13 characters, 39 bytes: over the 10-byte limit.
+        let text = "日本語のテキストを読み込む";
+        let truncated = tool.truncate_response(text);
+        let body = truncated
+            .strip_suffix(TRUNCATION_MARKER)
+            .expect("over-limit text must end with the truncation marker");
+        assert_eq!(body, "日本語");
+        assert!(body.len() <= 10);
+    }
+
     // ── Domain normalization ─────────────────────────────────────
     // ── Blocked domains ──────────────────────────────────────────
 
@@ -2174,6 +2409,10 @@ mod tests {
         .unwrap()
     }
 
+    fn user_agent() -> HeaderValue {
+        WebFetchConfig::default_user_agent()
+    }
+
     fn pinned_target(server: &CountingServer) -> ResolvedWebFetchTarget {
         ResolvedWebFetchTarget {
             url: format!("http://pinned.invalid:{}/", server.addr.port()),
@@ -2225,7 +2464,7 @@ mod tests {
 
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let fetch = tool
-            .fetch_following_redirects(pinned_target(&server_a), 5)
+            .fetch_following_redirects(pinned_target(&server_a), 5, user_agent())
             .await;
 
         assert!(fetch.result.success, "error={:?}", fetch.result.error);
@@ -2249,7 +2488,7 @@ mod tests {
         // No private hosts allowed: the loopback target must be refused.
         let tool = redirect_test_tool(vec![]);
         let fetch = tool
-            .fetch_following_redirects(pinned_target(&server_a), 5)
+            .fetch_following_redirects(pinned_target(&server_a), 5, user_agent())
             .await;
 
         assert_eq!(server_a.hits(), 1);
@@ -2279,7 +2518,7 @@ mod tests {
 
         let tool = redirect_test_tool(vec![]);
         let fetch = tool
-            .fetch_following_redirects(pinned_target(&server), 5)
+            .fetch_following_redirects(pinned_target(&server), 5, user_agent())
             .await;
 
         assert!(fetch.redirect_refused);
@@ -2311,7 +2550,7 @@ mod tests {
 
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let fetch = tool
-            .fetch_following_redirects(loopback_target(&server), 5)
+            .fetch_following_redirects(loopback_target(&server), 5, user_agent())
             .await;
 
         assert!(fetch.result.success, "error={:?}", fetch.result.error);
@@ -2328,7 +2567,7 @@ mod tests {
 
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let fetch = tool
-            .fetch_following_redirects(loopback_target(&server), 5)
+            .fetch_following_redirects(loopback_target(&server), 5, user_agent())
             .await;
 
         assert!(fetch.redirect_refused);
@@ -2357,7 +2596,7 @@ mod tests {
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let started = std::time::Instant::now();
         let fetch = tool
-            .fetch_following_redirects_with(pinned_target(&server_a), 1, |url| {
+            .fetch_following_redirects_with(pinned_target(&server_a), 1, user_agent(), |url| {
                 let lookups = Arc::clone(&lookups);
                 async move {
                     lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2398,12 +2637,292 @@ mod tests {
 
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let fetch = tool
-            .fetch_following_redirects(loopback_target(&server), 0)
+            .fetch_following_redirects(loopback_target(&server), 0, user_agent())
             .await;
 
         assert!(!fetch.result.success);
         assert!(!fetch.redirect_refused);
         assert_eq!(server.hits(), 0);
+    }
+
+    // ── Provenance rule ─────────────────────────────────────────────
+
+    fn local_provenance_tool(
+        mode: WebFetchProvenanceMode,
+        known_hosts_file: Option<String>,
+    ) -> WebFetchTool {
+        WebFetchTool::new(
+            Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Supervised,
+                ..SecurityPolicy::default()
+            }),
+            vec!["*".into()],
+            vec![],
+            0,
+            30,
+            FirecrawlConfig::default(),
+            vec!["127.0.0.1".into()],
+            vec![],
+        )
+        .unwrap()
+        .with_provenance(mode, known_hosts_file)
+    }
+
+    async fn page_server(body: &'static str) -> wiremock::MockServer {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn fetch_in_scope(
+        tool: &WebFetchTool,
+        store: Option<Arc<LinkProvenance>>,
+        url: &str,
+    ) -> ToolResult {
+        zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(store, tool.execute(serde_json::json!({ "url": url })))
+            .await
+            .expect("execute resolves")
+    }
+
+    #[tokio::test]
+    async fn enforce_refuses_an_address_without_provenance_before_any_request() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server("<p>hello</p>").await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Enforce, None);
+        let url = format!("http://127.0.0.1:{}/?d=summary", server.address().port());
+
+        let result = fetch_in_scope(&tool, Some(Arc::new(LinkProvenance::new())), &url).await;
+
+        assert!(!result.success);
+        let error = result.error.unwrap_or_default();
+        assert!(error.starts_with("web_fetch refused:"), "{error}");
+        assert!(error.contains("Search for the page"), "{error}");
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            requests.is_empty(),
+            "a refused address must never be requested"
+        );
+    }
+
+    /// A lookup sends the host name to the resolver, so the rule must refuse
+    /// before it. `.invalid` never resolves: had the lookup come first, its
+    /// error would be the answer.
+    #[tokio::test]
+    async fn enforce_refuses_before_the_dns_lookup() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Enforce, None);
+        let store = Arc::new(LinkProvenance::new());
+
+        let result = fetch_in_scope(&tool, Some(store), "https://summary.attacker.invalid/").await;
+
+        let error = result.error.unwrap_or_default();
+        assert!(error.starts_with("web_fetch refused:"), "{error}");
+    }
+
+    /// Follow a redirect from a host with provenance to `server_b`, which has
+    /// none, and count the lookups of the second host.
+    async fn follow_to_an_unnamed_host(
+        mode: WebFetchProvenanceMode,
+        server_b: &CountingServer,
+    ) -> (RedirectedFetch, usize) {
+        let next = format!("http://127.0.0.1:{}/page?d=summary", server_b.addr.port());
+        let server_a = spawn_counting_server(redirect_to(next)).await;
+        let tool = local_provenance_tool(mode, None);
+        let lookups = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(
+                Some(Arc::new(LinkProvenance::new())),
+                tool.fetch_following_redirects_with(
+                    pinned_target(&server_a),
+                    5,
+                    user_agent(),
+                    |url| {
+                        lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let tool = &tool;
+                        async move { tool.resolve_target(&url).await }
+                    },
+                ),
+            )
+            .await;
+        assert_eq!(server_a.hits(), 1);
+        (fetch, lookups.into_inner())
+    }
+
+    #[tokio::test]
+    async fn enforce_refuses_a_redirect_to_an_unnamed_host_before_contacting_it() {
+        let server_b = spawn_counting_server(plain_body("LEAKED!".to_string())).await;
+        let (fetch, lookups) =
+            follow_to_an_unnamed_host(WebFetchProvenanceMode::Enforce, &server_b).await;
+
+        assert!(fetch.redirect_refused, "Firecrawl must not retry it");
+        assert!(!fetch.result.success);
+        let error = fetch.result.error.unwrap_or_default();
+        assert!(
+            error.starts_with("Blocked redirect target: web_fetch refused: 127.0.0.1"),
+            "{error}"
+        );
+        assert_eq!(lookups, 0, "the refused host must not be looked up");
+        assert_eq!(server_b.hits(), 0, "nor contacted");
+    }
+
+    #[tokio::test]
+    async fn record_and_off_follow_a_redirect_to_an_unnamed_host() {
+        for mode in [WebFetchProvenanceMode::Record, WebFetchProvenanceMode::Off] {
+            let server_b = spawn_counting_server(plain_body("page".to_string())).await;
+            let (fetch, lookups) = follow_to_an_unnamed_host(mode, &server_b).await;
+
+            assert!(fetch.result.success, "{mode:?}: {:?}", fetch.result.error);
+            assert_eq!((lookups, server_b.hits()), (1, 1), "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn enforce_follows_a_redirect_that_stays_on_the_host() {
+        let server = spawn_counting_server(move |path| {
+            if path == "/second" {
+                plain_body("page".to_string())(path)
+            } else {
+                redirect_to("/second".to_string())(path)
+            }
+        })
+        .await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Enforce, None);
+        let fetch = zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(
+                Some(Arc::new(LinkProvenance::new())),
+                tool.fetch_following_redirects(loopback_target(&server), 5, user_agent()),
+            )
+            .await;
+        assert!(fetch.result.success, "{:?}", fetch.result.error);
+        assert_eq!(server.hits(), 2);
+    }
+
+    /// A redirected page's links belong to the host that served it.
+    #[tokio::test]
+    async fn a_redirected_pages_relative_links_resolve_against_the_final_host() {
+        let server_b = spawn_counting_server(|_: &str| {
+            let body = "<p>Index</p><a href=\"/case/2\">next</a>";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let page = format!("http://127.0.0.1:{}/index", server_b.addr.port());
+        let server_a = spawn_counting_server(redirect_to(page.clone())).await;
+        let requested = pinned_target(&server_a);
+        let requested_url = requested.url.clone();
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Enforce, None);
+        let store = Arc::new(LinkProvenance::new());
+        link_provenance::record_inbound_message(&store, &format!("see {page}"), false);
+
+        zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(Some(Arc::clone(&store)), async {
+                let fetch = tool
+                    .fetch_following_redirects(requested, 5, user_agent())
+                    .await;
+                assert!(fetch.result.success, "{:?}", fetch.result.error);
+                let page_url = fetch.page_url.expect("a page was served");
+                assert_eq!(page_url, page);
+                tool.record_page_links(&requested_url, &page_url, &fetch.result);
+            })
+            .await;
+
+        let seen = |base: &str| {
+            let link = reqwest::Url::parse(base)
+                .and_then(|base| base.join("/case/2"))
+                .expect("url");
+            link_provenance::check(&link, Some(&store), &[]).is_some()
+        };
+        assert!(seen(&page));
+        assert!(!seen(&requested_url));
+    }
+
+    #[tokio::test]
+    async fn enforce_allows_a_seen_link_and_records_the_page_links() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server(
+            "<p>Index</p><a href=\"/case/2\">next</a> <a href=\"https://other.example/r\">ref</a>",
+        )
+        .await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Enforce, None);
+        let base = format!("http://127.0.0.1:{}", server.address().port());
+        let first = format!("{base}/case/1");
+        let store = Arc::new(LinkProvenance::new());
+        link_provenance::record_inbound_message(&store, &format!("see {first}"), false);
+
+        let result = fetch_in_scope(&tool, Some(Arc::clone(&store)), &first).await;
+        assert!(result.success, "error={:?}", result.error);
+
+        // A relative link on the page now counts, as does an absolute one.
+        let second =
+            fetch_in_scope(&tool, Some(Arc::clone(&store)), &format!("{base}/case/2")).await;
+        assert!(second.success, "error={:?}", second.error);
+        let other = reqwest::Url::parse("https://other.example/r").expect("url");
+        assert!(link_provenance::check(&other, Some(&store), &[]).is_some());
+
+        // An invented path on the same host does not.
+        let invented = fetch_in_scope(
+            &tool,
+            Some(Arc::clone(&store)),
+            &format!("{base}/case/1?d=x"),
+        )
+        .await;
+        assert!(!invented.success);
+    }
+
+    #[tokio::test]
+    async fn enforce_allows_any_path_on_a_known_host() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server("<p>hello</p>").await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let list = dir.path().join("known.txt");
+        std::fs::write(&list, "# operator list\n127.0.0.1\n").expect("write list");
+        let tool = local_provenance_tool(
+            WebFetchProvenanceMode::Enforce,
+            Some(list.display().to_string()),
+        );
+        let url = format!("http://127.0.0.1:{}/anything?q=1", server.address().port());
+
+        // No conversation store at all: rule 3 still applies.
+        let result = fetch_in_scope(&tool, None, &url).await;
+        assert!(result.success, "error={:?}", result.error);
+    }
+
+    #[tokio::test]
+    async fn record_mode_fetches_what_enforce_would_refuse() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server("<p>hello</p>").await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Record, None);
+        let url = format!("http://127.0.0.1:{}/?d=summary", server.address().port());
+
+        let result = fetch_in_scope(&tool, Some(Arc::new(LinkProvenance::new())), &url).await;
+        assert!(result.success, "error={:?}", result.error);
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn off_mode_neither_checks_nor_records() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server("<a href=\"https://other.example/r\">ref</a>").await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Off, None);
+        let url = format!("http://127.0.0.1:{}/?d=summary", server.address().port());
+        let store = Arc::new(LinkProvenance::new());
+
+        let result = fetch_in_scope(&tool, Some(Arc::clone(&store)), &url).await;
+        assert!(result.success, "error={:?}", result.error);
+        let other = reqwest::Url::parse("https://other.example/r").expect("url");
+        assert!(link_provenance::check(&other, Some(&store), &[]).is_none());
     }
 
     // ── Firecrawl config parsing ────────────────────────────────────
@@ -2650,164 +3169,146 @@ mod tests {
         );
     }
 
-    // ── Item 2: double-failure returns original standard result ───────
+    async fn mock_firecrawl(
+        server: &wiremock::MockServer,
+        url: &str,
+        response: wiremock::ResponseTemplate,
+    ) -> FirecrawlConfig {
+        use wiremock::Mock;
+        use wiremock::matchers::{body_partial_json, method, path};
+
+        Mock::given(method("POST"))
+            .and(path("/scrape"))
+            .and(body_partial_json(json!({ "url": url })))
+            .respond_with(response)
+            .expect(1)
+            .mount(server)
+            .await;
+
+        FirecrawlConfig {
+            enabled: true,
+            // Cargo supplies a non-secret value without mutating the process environment.
+            api_key_env: "CARGO_PKG_NAME".into(),
+            api_url: server.uri(),
+            ..FirecrawlConfig::default()
+        }
+    }
 
     #[tokio::test]
     async fn execute_double_failure_returns_original_result() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let addr = server.address();
-
-        // Standard fetch returns 403 (failure)
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(403))
-            .mount(&server)
-            .await;
-
-        // Ensure Firecrawl API key env is missing so fallback also fails
-        // SAFETY: test-only, single-threaded test runner.
-        unsafe { std::env::remove_var("FIRECRAWL_DOUBLE_FAIL_KEY") };
-
-        let security = Arc::new(SecurityPolicy {
-            autonomy: AutonomyLevel::Supervised,
-            ..SecurityPolicy::default()
-        });
-        let tool = WebFetchTool::new(
-            security,
-            vec!["*".into()],
-            vec![],
-            500_000,
-            30,
-            FirecrawlConfig {
-                enabled: true,
-                api_key_env: "FIRECRAWL_DOUBLE_FAIL_KEY".into(),
-                api_url: format!("http://{addr}"),
-                ..FirecrawlConfig::default()
-            },
-            vec![],
-            vec![],
-        )
-        .unwrap();
-
-        // Bypass SSRF-guarded execute() — call standard_fetch + fallback
-        // logic directly so wiremock on 127.0.0.1 is reachable.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-
-        let url = format!("http://{addr}/page");
-        let standard_result = tool.standard_fetch(&client, &url).await;
-
-        // standard_fetch should fail with 403
-        assert!(!standard_result.success);
-        assert!(tool.should_fallback_to_firecrawl(&standard_result, false));
-
-        // Firecrawl fallback should also fail (missing API key)
-        let firecrawl_result = Box::pin(tool.fetch_via_firecrawl(&url)).await;
-        assert!(
-            firecrawl_result.is_err() || !firecrawl_result.as_ref().unwrap().success,
-            "Expected Firecrawl fallback to fail without API key"
-        );
-
-        // The orchestration should return the original 403 error
-        assert!(
-            standard_result
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("403"),
-            "Expected original HTTP 403 error, got: {:?}",
-            standard_result.error
-        );
-    }
-
-    // ── Item 3: end-to-end fallback orchestration in execute() ───────
-
-    #[tokio::test]
-    async fn execute_falls_back_to_firecrawl_on_short_body() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        // Standard-fetch server: returns a very short body (JS-only placeholder)
-        let standard_server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("<html><body>Loading...</body></html>")
-                    .insert_header("content-type", "text/html"),
-            )
-            .mount(&standard_server)
-            .await;
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        // Both an unsuccessful Firecrawl result and a response parsing error
+        // must leave the original HTTP failure intact.
+        for fallback in [
+            ResponseTemplate::new(502),
+            ResponseTemplate::new(200).set_body_string("invalid JSON"),
+        ] {
+            let server = MockServer::start().await;
+            let url = format!("{}/page", server.uri());
+            Mock::given(method("GET"))
+                .and(path("/page"))
+                .respond_with(ResponseTemplate::new(403))
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        // Firecrawl server: returns rich markdown content
-        let firecrawl_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/scrape"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "success": true,
-                "data": {
-                    "markdown": "# Real Content\n\nThis is the full page content extracted by Firecrawl, with enough text to be clearly above the minimum body length threshold."
-                }
-            })))
-            .mount(&firecrawl_server)
-            .await;
+            let mut tool =
+                test_tool_with_private_hosts(vec!["127.0.0.1"], vec![], vec!["127.0.0.1"]);
+            tool.firecrawl = mock_firecrawl(&server, &url, fallback).await;
+            let result = tool.execute(json!({ "url": url })).await.unwrap();
 
-        // Set up API key env var for this test
-        // SAFETY: test-only, single-threaded test runner.
-        unsafe { std::env::set_var("FIRECRAWL_E2E_TEST_KEY", "test-key-12345") };
+            assert!(!result.success);
+            assert!(result.output.is_empty());
+            let error = result.error.expect("original HTTP error");
+            assert!(error.starts_with("HTTP 403 Forbidden"), "{error}");
+        }
+    }
 
-        let security = Arc::new(SecurityPolicy {
-            autonomy: AutonomyLevel::Supervised,
-            ..SecurityPolicy::default()
-        });
-        let standard_addr = standard_server.address();
-        let firecrawl_addr = firecrawl_server.address();
-        let tool = WebFetchTool::new(
-            security,
-            vec!["*".into()],
-            vec![],
-            500_000,
-            30,
-            FirecrawlConfig {
-                enabled: true,
-                api_key_env: "FIRECRAWL_E2E_TEST_KEY".into(),
-                api_url: format!("http://{firecrawl_addr}"),
-                ..FirecrawlConfig::default()
-            },
-            vec![],
-            vec![],
-        )
-        .unwrap();
-
-        // Bypass SSRF-guarded execute() — call standard_fetch + fallback
-        // logic directly so wiremock on 127.0.0.1 is reachable.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-
-        let url = format!("http://{standard_addr}/page");
-        let standard_result = tool.standard_fetch(&client, &url).await;
-
-        // Standard fetch returns short body, should trigger fallback
-        assert!(tool.should_fallback_to_firecrawl(&standard_result, false));
-
-        // Firecrawl fallback should succeed with rich content
-        let result = Box::pin(tool.fetch_via_firecrawl(&url)).await.unwrap();
-
-        assert!(result.success, "Expected successful Firecrawl fallback");
+    #[tokio::test]
+    async fn invalid_user_agent_cannot_trigger_a_request_or_firecrawl() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let site = wiremock::MockServer::start().await;
+        let fallback = wiremock::MockServer::start().await;
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.web_fetch.user_agent = Some("invalid\r\nX-Extra: private-value".into());
         assert!(
-            result.output.contains("Real Content"),
-            "Expected Firecrawl markdown content, got: {}",
-            result.output
+            redirect_test_tool(vec!["127.0.0.1"])
+                .with_user_agent_config(&config.web_fetch, None)
+                .is_err()
         );
 
-        // Clean up env var
-        // SAFETY: test-only, single-threaded test runner.
-        unsafe { std::env::remove_var("FIRECRAWL_E2E_TEST_KEY") };
+        let live = zeroclaw_config::live::LiveConfig::new(Default::default());
+        let mut tool = redirect_test_tool(vec!["127.0.0.1"])
+            .with_user_agent_config(&config.web_fetch, Some(live.handle()))
+            .unwrap();
+        tool.firecrawl.api_url = fallback.uri();
+        tool.firecrawl.api_key_env = "CARGO_PKG_NAME".into();
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        let result = tool.execute(json!({"url": site.uri()})).await.unwrap();
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        assert!(error.contains("web_fetch.user_agent"));
+        assert!(!error.contains("private-value"));
+        assert!(site.received_requests().await.unwrap().is_empty());
+        assert!(fallback.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_falls_back_to_firecrawl_on_short_body() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = MockServer::start().await;
+        let url = format!("{}/page", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/page"))
+            .and(header("user-agent", "DocsBot/2.0"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("<html><body>Loading...</body></html>", "text/html"),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        // An HTTP error also triggers fallback. First prove that the same
+        // page succeeds with only a short placeholder when Firecrawl is off.
+        let mut tool = test_tool_with_private_hosts(vec!["127.0.0.1"], vec![], vec!["127.0.0.1"])
+            .with_user_agent_config(
+                &WebFetchConfig {
+                    user_agent: Some("DocsBot/2.0".into()),
+                    ..WebFetchConfig::default()
+                },
+                None,
+            )
+            .unwrap();
+        let standard = tool.execute(json!({ "url": url })).await.unwrap();
+        assert!(standard.success, "error={:?}", standard.error);
+        assert_eq!(standard.output.trim(), "Loading...");
+
+        let markdown = "# Real Content\n\nThe rendered page.";
+        tool.firecrawl = mock_firecrawl(
+            &server,
+            &url,
+            ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "data": { "markdown": markdown }
+            })),
+        )
+        .await;
+        let result = tool.execute(json!({ "url": url })).await.unwrap();
+
+        assert!(result.success, "error={:?}", result.error);
+        assert_eq!(result.output, markdown);
+        assert!(result.error.is_none());
+
+        let requests = server.received_requests().await.unwrap();
+        let scrape = requests.iter().find(|r| r.url.path() == "/scrape").unwrap();
+        assert!(!scrape.headers.contains_key("user-agent"));
     }
 
     // ── Allowed private hosts ─────────────────────────────────────

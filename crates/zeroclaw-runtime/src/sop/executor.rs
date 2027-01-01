@@ -1,7 +1,5 @@
 //! Live SOP action executor.
 
-use std::collections::VecDeque;
-use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -9,16 +7,23 @@ use anyhow::{Context, Result};
 use super::approval::{BrokerOutcome, ResolveOutcome};
 use super::audit::SopAuditLogger;
 use super::engine::SopEngine;
-use super::types::{
-    SopExecutionWitness, SopRun, SopRunAction, SopStep, SopStepResult, StepToolCall,
-};
+use super::types::{SopExecutionWitness, SopRun, SopRunAction, SopStep, SopStepResult};
 
 use crate::live_config_authority::AgentExecutionCapability;
-use zeroclaw_infra::redact::{scrub_credentials, scrub_credentials_value};
-use zeroclaw_infra::truncate::truncate_tool_result;
 
-const MAX_STEP_TOOL_CALLS: usize = 256;
-const MAX_STEP_TOOL_OUTPUT_CHARS: usize = 4096;
+#[cfg(test)]
+pub(crate) use crate::ports::sop::{
+    LiveActionQueue, new_live_action_queue, record_step_tool_call, scope_live_action_queue,
+};
+pub(crate) use crate::ports::sop::{drain_step_calls, new_step_call_sink, scope_step_call_sink};
+
+#[cfg(test)]
+pub(crate) fn drain_live_actions(queue: &LiveActionQueue) -> Vec<QueuedSopAction> {
+    crate::ports::sop::drain_live_actions(queue)
+        .into_iter()
+        .filter_map(|action| action.downcast::<QueuedSopAction>().ok().map(|b| *b))
+        .collect()
+}
 
 /// Live SOP action captured by SOP tools while they run inside an agent turn.
 #[derive(Clone)]
@@ -26,94 +31,6 @@ pub(crate) struct QueuedSopAction {
     pub engine: Arc<Mutex<SopEngine>>,
     pub audit: Option<Arc<SopAuditLogger>>,
     pub action: SopRunAction,
-}
-
-pub(crate) type LiveActionQueue = Arc<Mutex<VecDeque<QueuedSopAction>>>;
-
-/// Ordered tool invocations captured while a live SOP step's nested tool
-/// loop runs. Scoped per step so concurrent runs never interleave.
-pub(crate) type StepCallSink = Arc<Mutex<Vec<StepToolCall>>>;
-
-tokio::task_local! {
-    static LIVE_SOP_ACTION_QUEUE: Option<LiveActionQueue>;
-    static LIVE_STEP_CALL_SINK: Option<StepCallSink>;
-}
-
-pub(crate) fn new_live_action_queue() -> LiveActionQueue {
-    Arc::new(Mutex::new(VecDeque::new()))
-}
-
-pub(crate) async fn scope_live_action_queue<T>(
-    queue: LiveActionQueue,
-    future: impl Future<Output = T>,
-) -> T {
-    LIVE_SOP_ACTION_QUEUE.scope(Some(queue), future).await
-}
-
-pub(crate) fn new_step_call_sink() -> StepCallSink {
-    Arc::new(Mutex::new(Vec::new()))
-}
-
-pub(crate) async fn scope_step_call_sink<T>(
-    sink: StepCallSink,
-    future: impl Future<Output = T>,
-) -> T {
-    LIVE_STEP_CALL_SINK.scope(Some(sink), future).await
-}
-
-/// Record one executed tool call into the innermost active step sink.
-/// No-op outside a live SOP step scope, so the turn loop can call this
-/// unconditionally.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn record_step_tool_call(
-    tool: &str,
-    args: &serde_json::Value,
-    success: bool,
-    output: String,
-    output_data: Option<serde_json::Value>,
-    error: Option<&str>,
-    duration_ms: u64,
-) {
-    let _ = LIVE_STEP_CALL_SINK.try_with(|sink| {
-        if let Some(sink) = sink
-            && let Ok(mut calls) = sink.lock()
-        {
-            if calls.len() >= MAX_STEP_TOOL_CALLS {
-                return;
-            }
-            let index = u32::try_from(calls.len()).unwrap_or(u32::MAX);
-            let scrubbed_args = scrub_credentials(&args.to_string());
-            let args = serde_json::from_str(&scrubbed_args).unwrap_or(serde_json::Value::Null);
-            let output =
-                truncate_tool_result(&scrub_credentials(&output), MAX_STEP_TOOL_OUTPUT_CHARS);
-            let output_data = output_data.map(scrub_credentials_value);
-            calls.push(StepToolCall {
-                index,
-                tool: tool.to_string(),
-                args,
-                success,
-                output,
-                output_data,
-                error: error.map(scrub_credentials),
-                duration_ms,
-            });
-        }
-    });
-}
-
-/// True when a live SOP step scope is active on this task, so the turn loop
-/// can skip the argument/output clones the capture would otherwise consume.
-pub(crate) fn step_capture_active() -> bool {
-    LIVE_STEP_CALL_SINK
-        .try_with(|sink| sink.is_some())
-        .unwrap_or(false)
-}
-
-pub(crate) fn drain_step_calls(sink: &StepCallSink) -> Vec<StepToolCall> {
-    match sink.lock() {
-        Ok(mut calls) => std::mem::take(&mut *calls),
-        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-    }
 }
 
 /// Queue a live action when the current tool call is running inside an agent
@@ -136,20 +53,7 @@ pub(crate) fn enqueue_live_action(
         audit,
         action: action.clone(),
     };
-    let _ = LIVE_SOP_ACTION_QUEUE.try_with(|queue| {
-        if let Some(queue) = queue
-            && let Ok(mut queue) = queue.lock()
-        {
-            queue.push_back(queued);
-        }
-    });
-}
-
-pub(crate) fn drain_live_actions(queue: &LiveActionQueue) -> Vec<QueuedSopAction> {
-    match queue.lock() {
-        Ok(mut queue) => queue.drain(..).collect(),
-        Err(poisoned) => poisoned.into_inner().drain(..).collect(),
-    }
+    crate::ports::sop::enqueue_live_action_boxed(Box::new(queued));
 }
 
 fn validate_managed_execution_witness(
@@ -1149,7 +1053,7 @@ async fn drive_headless_run(
                                 // before.
                                 memory: step_memory,
                                 execution_admission: execution_admission.clone(),
-                                sop_step_scope: Some(scope),
+                                sop_step_scope: Some(Arc::new(scope)),
                                 // Runtime-owned step identifier, matching the
                                 // engine's nested-SOP turn-id shape.
                                 internal_principal: Some(
@@ -1798,6 +1702,207 @@ mod tests {
             memory.principal_scope(),
             Some(owner.with_agent(Some("stepper".to_string())))
         );
+    }
+
+    /// A provider that calls `file_read` on `input.txt` once and then finishes.
+    struct InputReader {
+        _server: wiremock::MockServer,
+        /// The tool results the provider was sent.
+        results: Arc<Mutex<Vec<String>>>,
+        /// Takes effect just before the provider asks for the tool.
+        change: Arc<Mutex<Option<(LiveConfigAuthority, zeroclaw_config::schema::Config)>>>,
+    }
+
+    impl InputReader {
+        /// Exclude one more tool from the agent while its turn is running.
+        fn change_policy_during_the_turn(
+            &self,
+            authority: &LiveConfigAuthority,
+            config: &zeroclaw_config::schema::Config,
+        ) {
+            let mut changed = config.clone();
+            changed
+                .risk_profiles
+                .get_mut("stepper")
+                .unwrap()
+                .excluded_tools
+                .push("glob_search".into());
+            *self.change.lock().unwrap() = Some((authority.clone(), changed));
+        }
+
+        /// The one tool call either read the input or was refused.
+        fn assert_read(&self, admitted: bool) {
+            let results = self.results.lock().unwrap();
+            assert_eq!(results.len(), 1, "one tool call: {results:?}");
+            assert_eq!(results[0].contains(STEP_INPUT), admitted, "{results:?}");
+            let refusal =
+                zeroclaw_config::policy::dispatch::DispatchPolicyError::BindingChanged.to_string();
+            assert_eq!(results[0].contains(&refusal), !admitted, "{results:?}");
+        }
+    }
+
+    /// Point `stepper` at an [`InputReader`].
+    async fn provider_reading_input(config: &mut zeroclaw_config::schema::Config) -> InputReader {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_config::schema::{ModelProviderConfig, OllamaModelProviderConfig};
+
+        let server = MockServer::start().await;
+        let results = Arc::new(Mutex::new(Vec::<String>::new()));
+        let change = Arc::new(Mutex::new(
+            None::<(LiveConfigAuthority, zeroclaw_config::schema::Config)>,
+        ));
+        let seen = Arc::clone(&results);
+        let pending = Arc::clone(&change);
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let message = match messages.iter().find(|message| message["role"] == "tool") {
+                    Some(result) => {
+                        let content = result["content"].as_str().unwrap();
+                        seen.lock().unwrap().push(content.to_string());
+                        json!({"role": "assistant", "content": "done"})
+                    }
+                    None => {
+                        if let Some((authority, changed)) = pending.lock().unwrap().take() {
+                            authority.publish_for_test(changed);
+                        }
+                        json!({"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "read-input", "type": "function",
+                            "function": {
+                                "name": "file_read",
+                                "arguments": json!({"path": "input.txt"}).to_string(),
+                            },
+                        }]})
+                    }
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "fixture", "model": "fixture",
+                    "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                }))
+            })
+            .mount(&server)
+            .await;
+        config.providers.models.ollama.insert(
+            "fixture".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("fixture".into()),
+                    uri: Some(server.uri()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.agents.get_mut("stepper").unwrap().model_provider = "ollama.fixture".into();
+        InputReader {
+            _server: server,
+            results,
+            change,
+        }
+    }
+
+    const STEP_INPUT: &str = "input the turn has to read";
+
+    /// A step turn's policy is its agent's own with the SOP control tools
+    /// added to the exclusions. Under a live config every native tool checks
+    /// that policy before it runs, and an addition the runtime made itself is
+    /// not a change the operator has to reload for. One the operator makes
+    /// while the step runs still is.
+    #[tokio::test]
+    async fn a_managed_headless_step_runs_its_agents_native_tools() {
+        crate::install_default_ports();
+        for admitted in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = owned_run_config(&tmp);
+            let provider = provider_reading_input(&mut config).await;
+            let workspace = config.agent_workspace_dir("stepper");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::write(workspace.join("input.txt"), STEP_INPUT).unwrap();
+
+            let authority = LiveConfigAuthority::new(config.clone());
+            if !admitted {
+                provider.change_policy_during_the_turn(&authority, &config);
+            }
+            let mut engine = SopEngine::new(SopConfig::default())
+                .with_execution_capability(authority.execution_capability());
+            let mut sop = test_sop("reader");
+            sop.agent = Some("stepper".into());
+            engine.set_sops_for_test(vec![sop]);
+            let action = engine.start_run("reader", manual_event()).unwrap();
+            let run_id = extract_run_id(&action);
+            let engine = Arc::new(Mutex::new(engine));
+            Box::pin(drive_headless_run(
+                config,
+                Arc::clone(&engine),
+                None,
+                action,
+                None,
+                Some(authority.execution_capability()),
+            ))
+            .await;
+
+            provider.assert_read(admitted);
+            let guard = engine.lock().unwrap();
+            assert_eq!(
+                guard.get_run(&run_id).unwrap().status,
+                SopRunStatus::Completed
+            );
+        }
+    }
+
+    /// A step taken inside a live turn shares its scope with the subagents it
+    /// starts. They run under the session's policy, which may name a workspace
+    /// the session picked, so only the headless step's own turn may be
+    /// registered as a narrowed run.
+    #[tokio::test]
+    async fn a_live_steps_subagent_keeps_the_workspace_its_session_picked() {
+        crate::install_default_ports();
+        for admitted in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = owned_run_config(&tmp);
+            let provider = provider_reading_input(&mut config).await;
+            let mut policy =
+                zeroclaw_config::policy::SecurityPolicy::for_agent(&config, "stepper").unwrap();
+            policy.allowed_roots.push(policy.workspace_dir.clone());
+            policy.workspace_dir = tmp.path().join("picked");
+            std::fs::create_dir_all(&policy.workspace_dir).unwrap();
+            std::fs::write(policy.workspace_dir.join("input.txt"), STEP_INPUT).unwrap();
+
+            let authority = LiveConfigAuthority::new(config.clone());
+            if !admitted {
+                provider.change_policy_during_the_turn(&authority, &config);
+            }
+            let step = test_sop("live").steps[0].clone();
+            Box::pin(crate::agent::run(
+                config,
+                "stepper",
+                Some("read the input".into()),
+                None,
+                None,
+                None,
+                Vec::new(),
+                false,
+                None,
+                None,
+                zeroclaw_api::ingress::TurnOrigin::SubTurn,
+                crate::agent::loop_::AgentRunOverrides {
+                    security: Some(Arc::new(policy)),
+                    is_subagent: true,
+                    execution_capability: Some(authority.execution_capability()),
+                    sop_step_scope: Some(Arc::new(crate::sop::active_scope::HeadlessStepScope {
+                        run_id: "live".into(),
+                        step,
+                        config: SopConfig::default(),
+                    })),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+
+            provider.assert_read(admitted);
+        }
     }
 
     fn extract_run_id(action: &SopRunAction) -> String {

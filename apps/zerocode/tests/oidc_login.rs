@@ -24,6 +24,7 @@ use wiremock::{
 };
 
 const TOKEN: &str = "synthetic-oidc-access-token-never-print";
+const REFRESHED_TOKEN: &str = "synthetic-oidc-refreshed-token-never-print";
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -31,7 +32,9 @@ struct Fixture {
     gateway: MockServer,
     tls_task: tokio::task::JoinHandle<()>,
     initializes: Arc<AtomicUsize>,
+    refreshes: Arc<AtomicUsize>,
     auth_rejections: Arc<AtomicUsize>,
+    grant_refresh: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for Fixture {
@@ -51,11 +54,11 @@ impl Fixture {
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = params.self_signed(&ca_key).unwrap();
+        let ca = rcgen::CertifiedIssuer::self_signed(params, ca_key).unwrap();
         let server_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let server = params.signed_by(&server_key, &ca, &ca_key).unwrap();
+        let server = params.signed_by(&server_key, &ca).unwrap();
         let client_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
@@ -63,7 +66,7 @@ impl Fixture {
             params.not_before = rcgen::date_time_ymd(2000, 1, 1);
             params.not_after = rcgen::date_time_ymd(2001, 1, 1);
         }
-        let client = params.signed_by(&client_key, &ca, &ca_key).unwrap();
+        let client = params.signed_by(&client_key, &ca).unwrap();
         for (file, pem) in [
             ("ca.pem", ca.pem()),
             ("client.pem", client.pem()),
@@ -90,14 +93,20 @@ impl Fixture {
         let target = format!("wss://{}/rpc", listener.local_addr().unwrap());
         let initializes = Arc::new(AtomicUsize::new(0));
         let counter = initializes.clone();
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh_counter = refreshes.clone();
         let auth_rejections = Arc::new(AtomicUsize::new(0));
         let reject_counter = auth_rejections.clone();
+        let grant_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let grant_refresh_flag = grant_refresh.clone();
         let tls_task = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let acceptor = acceptor.clone();
                 let counter = counter.clone();
+                let refresh_counter = refresh_counter.clone();
                 let reject_counter = reject_counter.clone();
+                let grant_refresh_flag = grant_refresh_flag.clone();
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(stream).await else {
                         return;
@@ -106,26 +115,65 @@ impl Fixture {
                     let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
                         return;
                     };
-                    let frame = ws.next().await.unwrap().unwrap();
-                    let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                    assert_eq!(request["method"], "initialize");
-                    assert_eq!(request["params"]["auth_token"], TOKEN);
-                    assert_eq!(request["params"]["auth_provider"], "oidc.corp");
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    let reject_once = reject_counter
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                            remaining.checked_sub(1)
-                        })
-                        .is_ok();
-                    let response = if reject || reject_once {
-                        json!({"jsonrpc":"2.0", "id":request["id"], "error":{"code":-32010,"message":"authentication refused"}})
-                    } else {
-                        json!({"jsonrpc":"2.0", "id":request["id"], "result":{"server_version":env!("CARGO_PKG_VERSION"),"commands":[]}})
-                    };
-                    ws.send(Message::Text(response.to_string().into()))
-                        .await
-                        .unwrap();
-                    let _ = ws.next().await;
+                    while let Some(Ok(frame)) = ws.next().await {
+                        let Ok(text) = frame.to_text() else {
+                            continue;
+                        };
+                        let request: Value = serde_json::from_str(text).unwrap();
+                        let response = match request["method"].as_str() {
+                            Some("auth/refresh") => {
+                                assert_eq!(request["params"]["auth_provider"], "oidc.corp");
+                                refresh_counter.fetch_add(1, Ordering::SeqCst);
+                                if grant_refresh_flag.load(Ordering::SeqCst) {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": request["id"],
+                                        "result": {
+                                            "access_token": REFRESHED_TOKEN,
+                                            "expires_in": 3600
+                                        }
+                                    })
+                                } else {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": request["id"],
+                                        "error": {
+                                            "code": -32010,
+                                            "message": "device authentication refresh refused"
+                                        }
+                                    })
+                                }
+                            }
+                            Some("initialize") => {
+                                let expected_token = if grant_refresh_flag.load(Ordering::SeqCst) {
+                                    REFRESHED_TOKEN
+                                } else {
+                                    TOKEN
+                                };
+                                assert_eq!(request["params"]["auth_token"], expected_token);
+                                assert_eq!(request["params"]["auth_provider"], "oidc.corp");
+                                counter.fetch_add(1, Ordering::SeqCst);
+                                let reject_once = reject_counter
+                                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                                        remaining.checked_sub(1)
+                                    })
+                                    .is_ok();
+                                if reject || reject_once {
+                                    json!({"jsonrpc":"2.0", "id":request["id"], "error":{"code":-32010,"message":"authentication refused"}})
+                                } else {
+                                    json!({"jsonrpc":"2.0", "id":request["id"], "result":{"server_version":env!("CARGO_PKG_VERSION"),"commands":[]}})
+                                }
+                            }
+                            other => panic!("unexpected RPC method: {other:?}"),
+                        };
+                        if ws
+                            .send(Message::Text(response.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 });
             }
         });
@@ -153,7 +201,7 @@ impl Fixture {
                 assert!(body.get("pairing_code").is_none());
                 let mut csr = rcgen::CertificateSigningRequestParams::from_pem(body["csr_pem"].as_str().unwrap()).unwrap();
                 csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-                let cert = csr.signed_by(&ca, &ca_key).unwrap();
+                let cert = csr.signed_by(&ca).unwrap();
                 ResponseTemplate::new(200).set_body_json(json!({
                     "cert_pem": cert.pem(), "ca_chain_pem": ca.pem(),
                     "device_id": "first-contact-device", "not_after": chrono::Utc::now().timestamp()+2592000
@@ -165,7 +213,9 @@ impl Fixture {
             gateway,
             tls_task,
             initializes,
+            refreshes,
             auth_rejections,
+            grant_refresh,
         }
     }
 
@@ -233,6 +283,32 @@ impl Fixture {
 
     fn config(&self) -> std::path::PathBuf {
         self.dir.path().join("zerocode-config.toml")
+    }
+
+    fn plain_startup(&self) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_zerocode"));
+        cmd.arg("--config-dir")
+            .arg(self.dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        for (key, _) in std::env::vars()
+            .filter(|(key, _)| key.starts_with("ZEROCODE_") || key == "ZEROCLAW_AUTH_TOKEN")
+        {
+            cmd.env_remove(key);
+        }
+        cmd
+    }
+
+    async fn cert_requests(&self) -> usize {
+        self.gateway
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|req| req.url.path() == "/api/oidc/corp/certificate")
+            .count()
     }
 }
 
@@ -593,14 +669,14 @@ async fn refused_rotated_ca_preserves_the_saved_trust_anchor() {
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let foreign_ca = params.self_signed(&key).unwrap();
+    let foreign_ca = rcgen::CertifiedIssuer::self_signed(params, key).unwrap();
     Mock::given(method("POST")).and(path("/api/oidc/corp/certificate"))
         .respond_with(move |request:&wiremock::Request| {
             let body:Value=serde_json::from_slice(&request.body).unwrap();
             let mut csr=rcgen::CertificateSigningRequestParams::from_pem(body["csr_pem"].as_str().unwrap()).unwrap();
             csr.params.extended_key_usages=vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
             ResponseTemplate::new(200).set_body_json(json!({
-                "cert_pem":csr.signed_by(&foreign_ca,&key).unwrap().pem(), "ca_chain_pem":foreign_ca.pem(),
+                "cert_pem":csr.signed_by(&foreign_ca).unwrap().pem(), "ca_chain_pem":foreign_ca.pem(),
                 "device_id":"synthetic-foreign-device","not_after":chrono::Utc::now().timestamp()+2592000
             }))
         }).with_priority(1).mount(&f.gateway).await;
@@ -610,11 +686,25 @@ async fn refused_rotated_ca_preserves_the_saved_trust_anchor() {
     for (path, bytes) in files {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
-    let out = f.first_contact().output().await.unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    let initializes_before = f.initializes.load(Ordering::SeqCst);
+    let cert_requests_before = f.cert_requests().await;
+    let mut child = f.plain_startup().spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.initializes.load(Ordering::SeqCst) < initializes_before + 1 {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("plain startup failed with preserved trust anchor: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("preserved saved trust anchor and credentials must connect cleanly");
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    assert_eq!(
+        f.cert_requests().await,
+        cert_requests_before,
+        "connecting with preserved credentials must not request another certificate"
     );
 }
 
@@ -703,4 +793,219 @@ async fn startup_renewal_honors_current_tls_flags_without_persisting_them() {
         );
         assert!(after["expires_at"].as_integer().unwrap() > chrono::Utc::now().timestamp());
     }
+}
+
+#[tokio::test]
+async fn startup_silently_refreshes_expired_saved_login_over_mtls_without_browser_login() {
+    let f = Fixture::new(false).await;
+    let out = f.run().await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gateway_requests_after_login = f.gateway.received_requests().await.unwrap().len();
+    let initializes_before = f.initializes.load(Ordering::SeqCst);
+
+    // Expire the saved access token while keeping the valid mTLS device cert,
+    // and enable the daemon-held refresh grant on the loopback peer.
+    let mut config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(f.config()).unwrap()).unwrap();
+    config["connection"]["logins"][&f.target]["expires_at"] = toml::Value::Integer(1);
+    std::fs::write(f.config(), toml::to_string(&config).unwrap()).unwrap();
+    f.grant_refresh.store(true, Ordering::SeqCst);
+
+    let mut plain = tokio::process::Command::new(env!("CARGO_BIN_EXE_zerocode"));
+    plain
+        .arg("--config-dir")
+        .arg(f.dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars()
+        .filter(|(key, _)| key.starts_with("ZEROCODE_") || key == "ZEROCLAW_AUTH_TOKEN")
+    {
+        plain.env_remove(key);
+    }
+    let mut child = plain.spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.initializes.load(Ordering::SeqCst) < initializes_before + 1 {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("zerocode exited before completing silent mTLS refresh: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expired saved login must refresh via mTLS auth/refresh before initialize");
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.gateway.received_requests().await.unwrap().len(),
+        gateway_requests_after_login,
+        "silent mTLS refresh must not launch an interactive gateway device flow"
+    );
+}
+
+#[tokio::test]
+async fn managed_relogin_without_enroll_and_forced_startup_retry_reissue_certificate() {
+    let f = Fixture::new(false).await;
+    let out = f.first_contact().output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cert_gen_1 = f.saved_login()["tls"]["client_cert_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(f.cert_requests().await, 1);
+
+    // 1. Ordinary startup with a valid managed cert and token reuses the saved
+    // generation and does NOT request a new certificate.
+    let initializes_before = f.initializes.load(Ordering::SeqCst);
+    let mut child = f.plain_startup().spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.initializes.load(Ordering::SeqCst) < initializes_before + 1 {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("ordinary startup exited unexpectedly: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ordinary startup must connect using the saved managed certificate");
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    assert_eq!(f.cert_requests().await, 1);
+    assert_eq!(
+        f.saved_login()["tls"]["client_cert_path"].as_str().unwrap(),
+        cert_gen_1
+    );
+
+    // 2. Managed `zerocode login` WITHOUT `--enroll` re-issues a fresh
+    // certificate generation so the gateway can claim a newly staged grant.
+    let out = f.first_contact().output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cert_gen_2 = f.saved_login()["tls"]["client_cert_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(f.cert_requests().await, 2);
+    assert_ne!(
+        cert_gen_2, cert_gen_1,
+        "managed re-login without --enroll must persist a new certificate generation"
+    );
+
+    // 3. Forced startup retry after a `-32010` auth refusal (with refresh
+    // unavailable) also re-issues a fresh managed certificate generation.
+    let initializes_before = f.initializes.load(Ordering::SeqCst);
+    f.auth_rejections.store(1, Ordering::SeqCst);
+    let mut child = f.plain_startup().spawn().unwrap();
+    // Expect: 1 rejected initialize + 1 login validation initialize + 1 retry initialize.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while f.initializes.load(Ordering::SeqCst) < initializes_before + 3 {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("forced startup retry exited unexpectedly: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("forced startup retry must re-enroll and reconnect");
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let cert_gen_3 = f.saved_login()["tls"]["client_cert_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(f.cert_requests().await, 3);
+    assert_ne!(
+        cert_gen_3, cert_gen_2,
+        "forced startup retry must persist a new managed certificate generation"
+    );
+}
+
+#[tokio::test]
+async fn external_certificate_relogin_and_cli_override_do_not_reissue_certificate() {
+    let f = Fixture::new(false).await;
+    // Initial login using explicit external client cert/key saves those paths.
+    let out = f.run().await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let external_cert = f.saved_login()["tls"]["client_cert_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(f.cert_requests().await, 0);
+
+    // 1. Re-running `zerocode login` without CLI cert flags against a saved
+    // external cert preserves it and does NOT call the certificate route.
+    let out = f.first_contact().output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(f.cert_requests().await, 0);
+    assert_eq!(
+        f.saved_login()["tls"]["client_cert_path"].as_str().unwrap(),
+        external_cert
+    );
+
+    // 2. Forced startup retry against the saved external cert also preserves it
+    // without requesting a certificate.
+    let initializes_before = f.initializes.load(Ordering::SeqCst);
+    f.auth_rejections.store(1, Ordering::SeqCst);
+    let mut child = f.plain_startup().spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while f.initializes.load(Ordering::SeqCst) < initializes_before + 3 {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("forced startup retry with external cert exited unexpectedly: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("forced startup retry with saved external cert must reconnect");
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    assert_eq!(f.cert_requests().await, 0);
+    assert_eq!(
+        f.saved_login()["tls"]["client_cert_path"].as_str().unwrap(),
+        external_cert
+    );
+
+    // 3. Managed login followed by an explicit CLI `--tls-client-cert`/`--tls-client-key`
+    // override on `zerocode login` does NOT call the certificate route.
+    let f2 = Fixture::new(false).await;
+    let out = f2.first_contact().output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(f2.cert_requests().await, 1);
+    let out = f2.run().await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        f2.cert_requests().await,
+        1,
+        "CLI client certificate override must not request a managed certificate"
+    );
 }

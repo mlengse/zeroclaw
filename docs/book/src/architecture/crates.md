@@ -73,6 +73,18 @@ All channels implement the `Channel` trait from `zeroclaw-api`. Each is feature-
 
 The `orchestrator/` submodule handles message streaming, draft updates, multi-message splits, and the ACP server.
 
+### `zeroclaw-a2a`
+
+A2A (Agent2Agent) protocol core: the v1.0 wire model, the outbound HTTP client, and the inbound JSON-RPC server surface, split out of `zeroclaw-api` / `zeroclaw-tools` / `zeroclaw-gateway` so one crate owns the protocol.
+
+Structure mirrors the official `a2a-rs` SDK:
+
+- `a2a/a2a_wire.rs`: A2A v1.0 wire types (`AgentCard`, `Task`, `Message`, `Part`, `SendMessageResponse`, …)
+- `a2a_client/`: outbound client plus its protocol-layer config and `A2aPeerSource` seam
+- `a2a_server/`: `A2aServerState`, `a2a_router`, the `A2aExecutor` / `AgentCardProducer` host seams, and spec error shapes
+
+Host-coupled glue stays in the host crates: the four `a2a_*` tools and the live `A2aPeerSource` implementation in `zeroclaw-tools`, and card building plus auth in `zeroclaw-gateway`. Streaming and inbound task management are not part of this crate yet.
+
 ### `zeroclaw-gateway`
 
 HTTP/WebSocket gateway. Exposes the runtime over:
@@ -96,7 +108,7 @@ Each tool is registered via factory and described to the model via Fluent-locali
 
 ### `zeroclaw-memory`
 
-Conversation memory and retrieval. SQLite is the default backend; PostgreSQL is available behind `--features memory-postgres` for multi-instance deployments that need a shared, concurrent-write store. Optional:
+Conversation memory and retrieval. SQLite is the default backend. PostgreSQL (`--features memory-postgres`), MariaDB (`--features memory-mariadb`), and MySQL (`--features memory-mysql`) are opt-in shared stores for multi-instance deployments. MariaDB and MySQL recall are keyword-only, with no embeddings or vector search; both use `mysql://` URLs but resolve separate config maps, `[storage.mariadb.<alias>]` and `[storage.mysql.<alias>]`. Supported versions: MariaDB 11.4.5+ (CI tests 11.8) and MySQL 8.4 LTS; MySQL 8.0.17+ is best-effort, while MySQL 5.7 and older 8.0 releases are rejected. The SQL backend shares one implementation across both flags and supports `tls = true` (verified system roots) without silent fallback; custom CA/mTLS client certificates are not part of this iteration. Runtime database users need only `SELECT`/`INSERT`/`UPDATE`/`DELETE` plus the DDL needed to create their schema/table where applicable. Optional:
 
 - Embedding backends (OpenAI, Ollama, local)
 - Vector retrieval over stored conversations (pgvector when on PostgreSQL)

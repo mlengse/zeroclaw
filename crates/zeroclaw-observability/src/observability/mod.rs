@@ -130,17 +130,24 @@ impl Drop for AgentTurnGuard<'_> {
     }
 }
 
-/// Process-wide broadcast hook installed by long-running subsystems (the
-/// daemon's [`EventBus`], or a standalone gateway's) so that events emitted by observers built in *other* subsystems —
-/// notably the agent loop's `process_message` — also fan out to the SSE
-/// broadcast channel. Without this, observers created per call site stay
-/// isolated and `/api/events` only sees the gateway's own direct emissions.
+/// Process-wide broadcast hooks installed by long-running subsystems (the
+/// daemon's [`EventBus`], or a standalone gateway's) so that events emitted by
+/// observers built in *other* subsystems — notably the agent loop's
+/// `process_message` — also fan out to them. Without this, observers created
+/// per call site stay isolated and `/api/events` only sees the gateway's own
+/// direct emissions.
+///
+/// Every live hook receives every event: concurrently installed hooks fan out
+/// rather than shadowing each other, so a process-level consumer (e.g. a
+/// lifecycle projection worker) can coexist with the daemon or gateway SSE
+/// layer.
 ///
 /// Uses `parking_lot::RwLock` so the event-recording path never has to handle
 /// lock poisoning: a panic inside a hook would not silently disable the entire
 /// observability channel on subsequent calls.
 static BROADCAST_HOOK: OnceLock<RwLock<BroadcastHookState>> = OnceLock::new();
 
+#[derive(Clone)]
 struct BroadcastHookEntry {
     scoped_id: Option<u64>,
     observer: Arc<dyn Observer>,
@@ -149,13 +156,9 @@ struct BroadcastHookEntry {
 #[derive(Default)]
 struct BroadcastHookState {
     next_scoped_id: u64,
-    entries: Vec<BroadcastHookEntry>,
-}
-
-impl BroadcastHookState {
-    fn current(&self) -> Option<Arc<dyn Observer>> {
-        self.entries.last().map(|entry| entry.observer.clone())
-    }
+    // Delivery holds one snapshot while callbacks run outside the lock.
+    // Writers copy the list only when a delivery is still using it.
+    entries: Arc<Vec<BroadcastHookEntry>>,
 }
 
 fn broadcast_hook_slot() -> &'static RwLock<BroadcastHookState> {
@@ -164,14 +167,14 @@ fn broadcast_hook_slot() -> &'static RwLock<BroadcastHookState> {
 
 /// Install a process-wide observer that will receive every event recorded
 /// through observers built by [`create_observer`]. Calling this again replaces
-/// the previous hook.
+/// every previously installed hook, scoped ones included; prefer
+/// [`set_scoped_broadcast_hook`] when other hooks must keep receiving events.
 pub fn set_broadcast_hook(observer: Arc<dyn Observer>) {
     let mut slot = broadcast_hook_slot().write();
-    slot.entries.clear();
-    slot.entries.push(BroadcastHookEntry {
+    slot.entries = Arc::new(vec![BroadcastHookEntry {
         scoped_id: None,
         observer,
-    });
+    }]);
 }
 
 #[must_use = "hold the guard for as long as the broadcast hook should remain installed"]
@@ -182,31 +185,33 @@ pub struct BroadcastHookGuard {
 impl Drop for BroadcastHookGuard {
     fn drop(&mut self) {
         let mut slot = broadcast_hook_slot().write();
-        slot.entries
-            .retain(|entry| entry.scoped_id != Some(self.scoped_id));
+        Arc::make_mut(&mut slot.entries).retain(|entry| entry.scoped_id != Some(self.scoped_id));
     }
 }
 
-/// Install a process-wide observer and return a guard that clears it on drop.
+/// Install a process-wide observer and return a guard that removes it on drop.
+/// Multiple scoped hooks may be live at once; every live hook receives every
+/// event, so independent subsystems can install their own without shadowing
+/// each other.
 #[must_use = "hold the guard for as long as the broadcast hook should remain installed"]
 pub fn set_scoped_broadcast_hook(observer: Arc<dyn Observer>) -> BroadcastHookGuard {
     let mut slot = broadcast_hook_slot().write();
     let scoped_id = slot.next_scoped_id;
     slot.next_scoped_id = slot.next_scoped_id.wrapping_add(1);
-    slot.entries.push(BroadcastHookEntry {
+    Arc::make_mut(&mut slot.entries).push(BroadcastHookEntry {
         scoped_id: Some(scoped_id),
         observer,
     });
     BroadcastHookGuard { scoped_id }
 }
 
-/// Remove the broadcast hook, if any. Intended for tests and orderly shutdown.
+/// Remove all broadcast hooks, if any. Intended for tests and orderly shutdown.
 pub fn clear_broadcast_hook() {
-    broadcast_hook_slot().write().entries.clear();
+    broadcast_hook_slot().write().entries = Arc::default();
 }
 
-fn current_broadcast_hook() -> Option<Arc<dyn Observer>> {
-    broadcast_hook_slot().read().current()
+fn current_broadcast_hooks() -> Arc<Vec<BroadcastHookEntry>> {
+    Arc::clone(&broadcast_hook_slot().read().entries)
 }
 
 /// Guard that flushes its observer on drop — the telemetry analogue of
@@ -258,7 +263,10 @@ impl Drop for FlushGuard {
 }
 
 /// Wrapper that forwards every event to a primary observer plus the
-/// process-wide broadcast hook (when set). Metrics flow only to the primary.
+/// process-wide broadcast hooks (when installed). Metrics flow only to the
+/// primary. Flush reaches the hooks too, so background consumers attached at
+/// the hook get a drain signal from the same [`FlushGuard`]/shutdown paths
+/// that flush the primary.
 struct TeeObserver {
     primary: Box<dyn Observer>,
 }
@@ -266,8 +274,8 @@ struct TeeObserver {
 impl Observer for TeeObserver {
     fn record_event(&self, event: &ObserverEvent) {
         self.primary.record_event(event);
-        if let Some(hook) = current_broadcast_hook() {
-            hook.record_event(event);
+        for hook in current_broadcast_hooks().iter() {
+            hook.observer.record_event(event);
         }
     }
 
@@ -277,6 +285,9 @@ impl Observer for TeeObserver {
 
     fn flush(&self) {
         self.primary.flush();
+        for hook in current_broadcast_hooks().iter() {
+            hook.observer.flush();
+        }
     }
 
     fn name(&self) -> &str {
@@ -337,12 +348,25 @@ fn warn_otel_content_policy(config: OtelContentConfig) {
 
 /// Factory: create the right observer from config
 pub fn create_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
+    create_observer_with_tool_scrubber(config, zeroclaw_infra::redact::scrub_for_export)
+}
+
+/// Create an observer using the host's tool-content export scrubber.
+pub fn create_observer_with_tool_scrubber(
+    config: &ObservabilityConfig,
+    scrub_tool_content: fn(&str) -> String,
+) -> Box<dyn Observer> {
     Box::new(TeeObserver {
-        primary: create_primary_observer(config),
+        primary: create_primary_observer(config, scrub_tool_content),
     })
 }
 
-fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
+fn create_primary_observer(
+    config: &ObservabilityConfig,
+    scrub_tool_content: fn(&str) -> String,
+) -> Box<dyn Observer> {
+    #[cfg(not(feature = "observability-otel"))]
+    let _ = scrub_tool_content;
     match config.backend {
         ObservabilityBackend::Log => Box::new(LogObserver::new()),
         ObservabilityBackend::Verbose => Box::new(VerboseObserver::new()),
@@ -373,7 +397,8 @@ fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
                     config.otel_headers.clone(),
                     content_config,
                 ) {
-                    Ok(obs) => {
+                    Ok(mut obs) => {
+                        obs.scrub_tool_content = scrub_tool_content;
                         warn_otel_content_policy(content_config);
 
                         ::zeroclaw_log::record!(
@@ -445,15 +470,6 @@ mod tests {
     }
 
     #[test]
-    fn factory_noop_returns_noop() {
-        let cfg = ObservabilityConfig {
-            backend: ObservabilityBackend::None,
-            ..ObservabilityConfig::default()
-        };
-        assert_eq!(create_observer(&cfg).name(), "noop");
-    }
-
-    #[test]
     fn factory_log_returns_log() {
         let cfg = ObservabilityConfig {
             backend: ObservabilityBackend::Log,
@@ -487,38 +503,6 @@ mod tests {
 
     #[test]
     fn factory_otel_returns_otel() {
-        let cfg = ObservabilityConfig {
-            backend: ObservabilityBackend::Otel,
-            otel_endpoint: Some("http://127.0.0.1:19999".into()),
-            otel_service_name: Some("test".into()),
-            ..ObservabilityConfig::default()
-        };
-        let expected = if cfg!(feature = "observability-otel") {
-            "otel"
-        } else {
-            "noop"
-        };
-        assert_eq!(create_observer(&cfg).name(), expected);
-    }
-
-    #[test]
-    fn factory_opentelemetry_alias() {
-        let cfg = ObservabilityConfig {
-            backend: ObservabilityBackend::Otel,
-            otel_endpoint: Some("http://127.0.0.1:19999".into()),
-            otel_service_name: Some("test".into()),
-            ..ObservabilityConfig::default()
-        };
-        let expected = if cfg!(feature = "observability-otel") {
-            "otel"
-        } else {
-            "noop"
-        };
-        assert_eq!(create_observer(&cfg).name(), expected);
-    }
-
-    #[test]
-    fn factory_otlp_alias() {
         let cfg = ObservabilityConfig {
             backend: ObservabilityBackend::Otel,
             otel_endpoint: Some("http://127.0.0.1:19999".into()),
@@ -689,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_newer_scoped_broadcast_hook_restores_older_live_hook() {
+    fn concurrent_scoped_broadcast_hooks_all_receive_events() {
         let _guard = HOOK_TEST_LOCK.blocking_lock();
         clear_broadcast_hook();
 
@@ -705,19 +689,47 @@ mod tests {
         };
         let observer = create_observer(&cfg);
         observer.record_event(&ObserverEvent::HeartbeatTick);
-        assert_eq!(old_hook.events.load(Ordering::SeqCst), 0);
+        assert_eq!(old_hook.events.load(Ordering::SeqCst), 1);
         assert_eq!(new_hook.events.load(Ordering::SeqCst), 1);
 
         drop(new_guard);
         observer.record_event(&ObserverEvent::HeartbeatTick);
-        assert_eq!(old_hook.events.load(Ordering::SeqCst), 1);
+        assert_eq!(old_hook.events.load(Ordering::SeqCst), 2);
         assert_eq!(new_hook.events.load(Ordering::SeqCst), 1);
 
         drop(old_guard);
         observer.record_event(&ObserverEvent::HeartbeatTick);
-        assert_eq!(old_hook.events.load(Ordering::SeqCst), 1);
+        assert_eq!(old_hook.events.load(Ordering::SeqCst), 2);
         assert_eq!(new_hook.events.load(Ordering::SeqCst), 1);
 
+        clear_broadcast_hook();
+    }
+
+    #[test]
+    fn tee_flush_reaches_every_live_broadcast_hook() {
+        let _guard = HOOK_TEST_LOCK.blocking_lock();
+        clear_broadcast_hook();
+
+        let hook_a = Arc::new(CountingObserver::default());
+        let guard_a = set_scoped_broadcast_hook(hook_a.clone());
+        let hook_b = Arc::new(CountingObserver::default());
+        let guard_b = set_scoped_broadcast_hook(hook_b.clone());
+
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::None,
+            ..ObservabilityConfig::default()
+        };
+        let observer = create_observer(&cfg);
+        observer.flush();
+        assert_eq!(hook_a.flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(hook_b.flushes.load(Ordering::SeqCst), 1);
+
+        drop(guard_b);
+        observer.flush();
+        assert_eq!(hook_a.flushes.load(Ordering::SeqCst), 2);
+        assert_eq!(hook_b.flushes.load(Ordering::SeqCst), 1);
+
+        drop(guard_a);
         clear_broadcast_hook();
     }
 

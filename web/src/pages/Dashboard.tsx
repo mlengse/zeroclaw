@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Clock,
@@ -1033,30 +1033,41 @@ function SessionsTab() {
   const [pendingDelete, setPendingDelete] = useState<Session | null>(null);
 
   const { events } = useSSE({
-    filterTypes: ["session_update", "session_created", "session_closed"],
-    autoConnect: true,
+    filterTypes: [
+      "agent_end",
+      "session_update",
+      "session_created",
+      "session_closed",
+    ],
+    // The observer also reports agent_end, but the gateway sends its own
+    // frame after persisting the conversation. Refresh on that one.
+    acceptEvent: (event) =>
+      event.type !== "agent_end" || event.source !== "observability",
+    maxEvents: 1,
   });
+  const listRequest = useRef<AbortController | null>(null);
+  const [deleteRevision, setDeleteRevision] = useState(0);
 
-  const loadSessions = useCallback(() => {
-    getSessions()
+  useEffect(() => {
+    // Share the initial GET, but don't coalesce a refresh with a read that
+    // started before the turn or deletion finished.
+    const request = new AbortController();
+    listRequest.current = request;
+    const refresh = events.length > 0 || deleteRevision > 0;
+    getSessions(refresh ? request.signal : undefined)
       .then((data) => {
+        if (request.signal.aborted) return;
         setSessions(data);
+        setError(null);
         setLoading(false);
       })
       .catch((err) => {
+        if (request.signal.aborted) return;
         setError(err.message);
         setLoading(false);
       });
-  }, []);
-
-  useEffect(() => {
-    loadSessions();
-  }, [loadSessions]);
-
-  useEffect(() => {
-    if (events.length === 0) return;
-    loadSessions();
-  }, [events.length, loadSessions]);
+    return () => request.abort();
+  }, [events, deleteRevision]);
 
   const knownAgents = useMemo(() => {
     const s = new Set<string>();
@@ -1137,6 +1148,10 @@ function SessionsTab() {
     setDeleting(session.session_key);
     try {
       await deleteSession(session.session_key);
+      // Discard any pre-delete read, then fetch again so a concurrent
+      // turn in another chat is still reflected in the list.
+      listRequest.current?.abort();
+      setDeleteRevision((revision) => revision + 1);
       setSessions((prev) =>
         prev.filter((s) => s.session_key !== session.session_key),
       );
@@ -1346,6 +1361,9 @@ function SessionsTab() {
                     {session.message_count}
                   </span>
                   <span>{formatRelative(session.last_activity)}</span>
+                  {!session.session_key.startsWith("gw_") && (
+                    <span>{t("dashboard.delete_unavailable")}</span>
+                  )}
                 </div>
               </div>
               <div className="flex items-center gap-1 flex-shrink-0">
@@ -1361,9 +1379,9 @@ function SessionsTab() {
                 <button
                   type="button"
                   onClick={() => setPendingDelete(session)}
-                  disabled={deleting === session.session_key}
+                  disabled={deleting === session.session_key || !session.session_key.startsWith("gw_")}
                   className="p-1.5 rounded-lg hover:bg-[var(--pc-hover)] disabled:opacity-50"
-                  title={t("dashboard.delete_session")}
+                  title={t(session.session_key.startsWith("gw_") ? "dashboard.delete_session" : "dashboard.delete_unavailable")}
                   style={{ color: "var(--color-status-error)" }}
                 >
                   <Trash2 className="h-4 w-4" />
@@ -2290,6 +2308,7 @@ function isMemorySort(v: string): v is MemorySort {
 function MemoriesTab() {
   const [entries, setEntries] = useState<MemoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
   const agentFilter = searchParams.get("agent") ?? "";
@@ -2340,26 +2359,28 @@ function MemoriesTab() {
   const setSortBy = (v: MemorySort) =>
     setFilter("sort", v === "newest" ? "" : v);
 
-  const reload = useCallback(() => {
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
-    getMemory(
+    setError(null);
+    void getMemory(
       debouncedQuery.trim() || undefined,
       categoryFilter || undefined,
       agentFilter || undefined,
     )
       .then((rows) => {
-        setEntries(rows);
-        setLoading(false);
+        if (!cancelled) setEntries(rows);
       })
       .catch((err: unknown) => {
-        setError(err instanceof Error ? err.message : String(err));
-        setLoading(false);
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
       });
-  }, [agentFilter, categoryFilter, debouncedQuery]);
-
-  useEffect(() => {
-    reload();
-  }, [reload]);
+    return () => {
+      cancelled = true;
+    };
+  }, [agentFilter, categoryFilter, debouncedQuery, refresh]);
 
   useEffect(() => {
     getMapKeys("agents")
@@ -2432,47 +2453,13 @@ function MemoriesTab() {
       setFormContent("");
       setFormCategory("");
       setFormAgent("");
-      reload();
+      setRefresh((current) => current + 1);
     } catch (e) {
       setFormError(e instanceof Error ? e.message : String(e));
     } finally {
       setSubmitting(false);
     }
   };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-48">
-        <div className="flex items-center gap-3">
-          <div
-            className="h-6 w-6 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
-          />
-          <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
-            {t("dashboard.mem.loading")}
-          </span>
-        </div>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div
-        className="rounded-2xl border p-4"
-        style={{
-          background: "var(--color-status-error-alpha-08)",
-          borderColor: "var(--color-status-error-alpha-20)",
-          color: "var(--color-status-error)",
-        }}
-      >
-        {error}
-      </div>
-    );
-  }
 
   return (
     <div className="card p-5 animate-slide-in-up space-y-4">
@@ -2484,18 +2471,20 @@ function MemoriesTab() {
         >
           {t("dashboard.mem.heading")}
         </h2>
-        <span
-          className="text-xs font-mono px-2 py-0.5 rounded-full"
-          style={{
-            background: "rgba(var(--pc-accent-rgb), 0.1)",
-            color: "var(--pc-accent)",
-          }}
-        >
-          {visibleEntries.length}
-          {visibleEntries.length !== entries.length
-            ? ` / ${entries.length}`
-            : ""}
-        </span>
+        {!loading && !error && (
+          <span
+            className="text-xs font-mono px-2 py-0.5 rounded-full"
+            style={{
+              background: "rgba(var(--pc-accent-rgb), 0.1)",
+              color: "var(--pc-accent)",
+            }}
+          >
+            {visibleEntries.length}
+            {visibleEntries.length !== entries.length
+              ? ` / ${entries.length}`
+              : ""}
+          </span>
+        )}
         <button
           type="button"
           onClick={() => {
@@ -2591,7 +2580,34 @@ function MemoriesTab() {
         </div>
       </div>
 
-      {visibleEntries.length === 0 ? (
+      {loading ? (
+      <div role="status" className="flex items-center justify-center h-48">
+        <div className="flex items-center gap-3">
+          <div
+            className="h-6 w-6 border-2 rounded-full animate-spin"
+            style={{
+              borderColor: "var(--pc-border)",
+              borderTopColor: "var(--pc-accent)",
+            }}
+          />
+          <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+            {t("dashboard.mem.loading")}
+          </span>
+        </div>
+      </div>
+      ) : error ? (
+      <div
+        role="alert"
+        className="rounded-2xl border p-4"
+        style={{
+          background: "var(--color-status-error-alpha-08)",
+          borderColor: "var(--color-status-error-alpha-20)",
+          color: "var(--color-status-error)",
+        }}
+      >
+        {error}
+      </div>
+      ) : visibleEntries.length === 0 ? (
         <p
           className="text-sm py-8 text-center"
           style={{ color: "var(--pc-text-faint)" }}
